@@ -1,0 +1,30 @@
+{
+  "source": [
+    "https://pokedaisy.com/dl/v1.7.2/pokedaisy-1.7.2-source.tar.gz",
+    "225e8009054519def8174c7412fe1852f3ea4845254d2e54027749bd3ca06823"
+  ],
+  "nested": [
+    "https://codeload.github.com/beebono/DSperate/tar.gz/99618eb956c66083618395dbae9bb5cbf0241d16",
+    "02962b14b45063b0c1dd1cf4aa928c00265b572cc490a57683cbc2647efb896d"
+  ],
+  "dsperate": [
+    "https://codeload.github.com/beebono/DSperate/tar.gz/ecb27c96a80dd2c4bf31a0316f9eef9354d73e04",
+    "7cf3eefc3acb325629026afccc338f9e7a38b688b229833ff444f1a53d4514d8"
+  ],
+  "dsperate-lr": [
+    "https://codeload.github.com/thwonp/dsperate-lr/tar.gz/801a2dc2bd9ddc6ec66eefd7b8f621d1d4b8adb6",
+    "362c7e415f6c13aff06a8200b348000e21e6984a8cc449e2c403df442478af4a"
+  ],
+  "melonds": [
+    "https://codeload.github.com/melonDS-emu/melonDS/tar.gz/b86390e4428bf38ce4c1ce0e9ca446d6d25955e8",
+    "0ae765f1cd0644bce04c034079e74272259c9dad20a9fa4537296f45390fc463"
+  ],
+  "mgba": [
+    "https://codeload.github.com/mgba-emu/mgba/tar.gz/26b7884bc25a5933960f3cdcd98bac1ae14d42e2",
+    "9475c26e9fa2f4b30c07ab6636e4b0a5b62e4baee2109ede7b2fecc52edae366"
+  ],
+  "zlib": [
+    "https://codeload.github.com/madler/zlib/tar.gz/51b7f2abdade71cd9bb0e7a373ef2610ec6f9daf",
+    "d9e270d46252734aa49770fbc544125391617956266f220bd63216c834f3a522"
+  ]
+}

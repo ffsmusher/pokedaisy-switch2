@@ -1,0 +1,13 @@
+.cache/
+dist/
+__pycache__/
+*.log
+*.nro
+*.elf
+*.sav
+*.nds
+*.gba
+*.gb
+*.gbc
+*.zip
+*.7z
