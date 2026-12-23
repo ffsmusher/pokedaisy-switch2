@@ -53,3 +53,9 @@ and pinned components are identified in [sources.json](sources.json) and
 [LZMA SDK 26.06](https://github.com/ip7z/7zip/releases/tag/26.06), with changes
 to report decoded data to the background writer. Third-party files retain their
 own notices. This independent port is unaffiliated with Nintendo and the original project.
+
+## Automated builds and releases
+
+[GitHub Actions](https://github.com/ffsmusher/pokedaisy-switch2/actions/workflows/nro.yml) builds each push to main and supports manual runs. Download the PokeDaisy-Switch2 artifact from a successful run for the standalone NRO, SD-ready ZIP and SHA-256 checksums.
+
+Push a new tag starting with `v` (for example `v1.7.2-r7`) to publish those files to [Releases](https://github.com/ffsmusher/pokedaisy-switch2/releases) after the build passes. Existing releases are never overwritten.
