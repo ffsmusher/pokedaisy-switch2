@@ -17,7 +17,12 @@ jobs:
         with:
           persist-credentials: false
       - name: Build ounce-devkit
-        run: docker build -t ounce-devkit:latest https://github.com/ouncebrew/ounce-devkit.git#707bcc9f2ce4042bd34eff03b6d3f7eb2670aa2b
+        run: |
+          for attempt in 1 2 3; do
+            docker build -t ounce-devkit:latest https://github.com/ouncebrew/ounce-devkit.git#707bcc9f2ce4042bd34eff03b6d3f7eb2670aa2b && exit 0
+            sleep 10
+          done
+          exit 1
       - name: Build PokeDaisy
         run: python3 build.py
         env:
@@ -43,7 +48,7 @@ jobs:
         with:
           name: PokeDaisy-Switch2
           path: release
-      - name: Publish verified files to GitHub Releases
+      - name: Publish verified NRO to GitHub Releases
         working-directory: release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -52,7 +57,7 @@ jobs:
         run: |
           sha256sum --check SHA256SUMS.txt
           gh release create "$TAG" --verify-tag --title "PokeDaisy Switch 2 $TAG" \
-            --notes "Extract the SD-ready ZIP at the SD card root, or download the standalone NRO. R7 archive optimizations have been tested on a development machine. Hardware testing is ongoing.
+            --notes "Download the NRO and put it in its own folder under /switch/ on your SD card.
 
           Based on PokeDaisy by Lidor Itzhari - https://pokedaisy.com" \
-            ./*.nro ./*.zip SHA256SUMS.txt
+            ./*.nro

@@ -58,4 +58,4 @@ own notices. This independent port is unaffiliated with Nintendo and the origina
 
 [GitHub Actions](https://github.com/ffsmusher/pokedaisy-switch2/actions/workflows/nro.yml) builds each push to main and supports manual runs. Download the PokeDaisy-Switch2 artifact from a successful run for the standalone NRO, SD-ready ZIP and SHA-256 checksums.
 
-Push a new tag starting with `v` (for example `v1.7.2-r7`) to publish those files to [Releases](https://github.com/ffsmusher/pokedaisy-switch2/releases) after the build passes. Existing releases are never overwritten.
+Push a new tag starting with `v` (for example `v1.7.2-r7`) to publish only the standalone NRO to [Releases](https://github.com/ffsmusher/pokedaisy-switch2/releases) after the build passes. Existing releases are never overwritten.
