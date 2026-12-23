@@ -17,7 +17,10 @@ for name, (url, digest) in json.loads((root / "sources.json").read_text()).items
     if not archive.exists():
         temp = archive.with_suffix(".part")
         print("Downloading", name, flush=True)
-        with urllib.request.urlopen(url, timeout=120) as response, temp.open("wb") as f:
+        request = urllib.request.Request(url, headers={
+            "User-Agent": "PokeDaisy-Switch2/1.7.2 (+https://github.com/ffsmusher/pokedaisy-switch2)"
+        })
+        with urllib.request.urlopen(request, timeout=120) as response, temp.open("wb") as f:
             shutil.copyfileobj(response, f)
         if hashlib.sha256(temp.read_bytes()).hexdigest() != digest:
             raise SystemExit(f"Download failed checksum verification for {name}")
