@@ -938,7 +938,7 @@ static void read8(int w,int h,void *out,int window) {
     static int count[2]={};
     ms[window]+=std::chrono::duration<double,std::milli>(Clock::now()-begin).count();
     if(++count[window]==300) {
-        fprintf(stderr,"R12: %s GPU readback including wait %.2f ms/call\n",window?"window":"dual",ms[window]/300);
+        fprintf(stderr,"R13: %s GPU readback including wait %.2f ms/call\n",window?"window":"dual",ms[window]/300);
         count[window]=0; ms[window]=0;
     }
 }

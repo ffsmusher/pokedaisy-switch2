@@ -5291,7 +5291,7 @@ static void perf_frame(uint64_t start, double hz) {
     if(coreIsDs) {
       extern void pd_jit_report(unsigned);
       pd_jit_report(n);
-      fprintf(stderr,"R12: %u texture uploads, %u identical frames reused\n",dsUploads,dsReused);
+      fprintf(stderr,"R13: %u texture uploads, %u identical frames reused\n",dsUploads,dsReused);
       dsUploads=dsReused=0;
     }
     if (rewindWindowMs > 0) {

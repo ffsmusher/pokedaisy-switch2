@@ -302,6 +302,137 @@
              drawPixel(&BGOBJLine[i], color, pixel & 0xFF000000);
          }
      }
+--- a/src/GPU3D_Soft.cpp
++++ b/src/GPU3D_Soft.cpp
+@@ -19,6 +19,7 @@
+ #include "GPU3D_Soft.h"
+ 
+ #include <algorithm>
++#include <switch/arm/counter.h>
+ #include <stdio.h>
+ #include <string.h>
+ #include "NDS.h"
+@@ -1782,6 +1783,41 @@
+     }
+ }
+ 
++void SoftRenderer::IndexRows(int count)
++{
++    memset(RowChanges, 0, sizeof(RowChanges));
++    memset(ActivePolys, 0, sizeof(ActivePolys));
++    for (int i = 0; i < count; ++i)
++    {
++        const auto* p = PolygonList[i].PolyData;
++        const int top = p->YTop, bottom = p->YBottom;
++        if (top >= 192 || bottom < top) continue;
++        const int begin = std::max(0, top);
++        // Zero-height primitives draw exactly once.
++        const int end = (bottom == top) ? top + 1 : bottom;
++        if (end <= begin) continue;
++        const u64 bit = u64{1} << (i & 63);
++        RowChanges[begin][i >> 6] |= bit;
++        if (end < 192) RowChanges[end][i >> 6] |= bit;
++    }
++}
++
++void SoftRenderer::DrawIndexedRow(const GPU& gpu, int y, int words)
++{
++    for (int w = 0; w < words; ++w)
++    {
++        ActivePolys[w] ^= RowChanges[y][w];
++        for (u64 bits = ActivePolys[w]; bits; bits &= bits - 1)
++        {
++            auto* rp = &PolygonList[64*w + __builtin_ctzll(bits)];
++            if (rp->PolyData->IsShadowMask)
++                RenderShadowMaskScanline(gpu.GPU3D, rp, y);
++            else
++                RenderPolygonScanline(gpu, rp, y);
++        }
++    }
++}
++
+ void SoftRenderer::RenderPolygons(const GPU& gpu, bool threaded, Polygon** polygons, int npolys)
+ {
+     int j = 0;
+@@ -1791,11 +1827,13 @@
+         SetupPolygon(&PolygonList[j++], polygons[i]);
+     }
+ 
+-    RenderScanline(gpu, 0, j);
++    IndexRows(j);
++    const int words = (j + 63) / 64;
++    DrawIndexedRow(gpu, 0, words);
+ 
+     for (s32 y = 1; y < 192; y++)
+     {
+-        RenderScanline(gpu, y, j);
++        DrawIndexedRow(gpu, y, words);
+         ScanlineFinalPass(gpu.GPU3D, y-1);
+ 
+         if (threaded)
+@@ -1905,10 +1943,40 @@
+     if (!SkippedFrame && RenderThreadRunning.load(std::memory_order_relaxed))
+     {
+         if (line < 192)
+-            // We need a scanline, so let's wait for the render thread to finish it.
+-            // (both threads process scanlines from top-to-bottom,
+-            // so we don't need to wait for a specific row)
+-            Platform::Semaphore_Wait(Sema_ScanlineCount);
++        {
++            // Consume exactly one signal per line. A short poll on the dedicated
++            // emulation core avoids sleep/wakeup latency when a line is nearly ready.
++            if (Platform::Semaphore_TryWait(Sema_ScanlineCount, 0))
++                ++ReadyLines;
++            else
++            {
++                const u64 start = armGetSystemTick();
++                const u64 budget = armNsToTicks(24000);
++                bool got = false;
++                do
++                {
++                    for (int n = 0; n < 16; ++n)
++                        if ((got = Platform::Semaphore_TryWait(Sema_ScanlineCount, 0))) break;
++                } while (!got && armGetSystemTick() - start < budget);
++                if (got) ++PolledLines;
++                else
++                {
++                    ++SlowLines;
++                    const u64 before = armGetSystemTick();
++                    Platform::Semaphore_Wait(Sema_ScanlineCount);
++                    SlowWaitTicks += armGetSystemTick() - before;
++                }
++                LineWaitTicks += armGetSystemTick() - start;
++            }
++            if (ReadyLines + PolledLines + SlowLines == 192 * 300)
++            {
++                fprintf(stderr, "R13: 3D lines/192 ready %.1f, polled %.1f, fallback %.1f; wait %.3f ms/frame (includes fallback %.3f)\n",
++                        ReadyLines / 300.0, PolledLines / 300.0, SlowLines / 300.0,
++                        armTicksToNs(LineWaitTicks) / 3e8, armTicksToNs(SlowWaitTicks) / 3e8);
++                ReadyLines = PolledLines = SlowLines = 0;
++                LineWaitTicks = SlowWaitTicks = 0;
++            }
++        }
+     }
+ 
+     return &ColorBuffer[(line * ScanlineWidth) + FirstPixelOffset];
+--- a/src/GPU3D_Soft.h
++++ b/src/GPU3D_Soft.h
+@@ -445,6 +445,15 @@
+     };
+ 
+     RendererPolygon PolygonList[2048];
++
++    // Each bit names one polygon in submission order. Only the main renderer
++    // uses the index. EXPAND has independent renderers and clipped row ranges.
++    u64 RowChanges[192][32];
++    u64 ActivePolys[32];
++    void IndexRows(int count);
++    void DrawIndexedRow(const GPU& gpu, int y, int words);
++    unsigned ReadyLines = 0, PolledLines = 0, SlowLines = 0;
++    u64 LineWaitTicks = 0, SlowWaitTicks = 0;
+     void TextureLookup(const GPU& gpu, u32 texparam, u32 texpal, s16 s, s16 t, u16* color, u8* alpha) const;
+     u32 RenderPixel(const GPU& gpu, const Polygon* polygon, u8 vr, u8 vg, u8 vb, s16 s, s16 t) const;
+     void PlotTranslucentPixel(const GPU3D& gpu3d, u32 pixeladdr, u32 color, u32 z, u32 polyattr, u32 shadow);
 --- a/src/ARMJIT.h
 +++ b/src/ARMJIT.h
 @@ -62,7 +62,13 @@
@@ -535,16 +666,16 @@
  
 +    if (++reportFrames==300) {
 +        const double scale=100.0 / (phase9+phase7+systemTicks+1);
-+        fprintf(stderr,"R12: %u sampled slices, ARM9+timers %.1f%% ARM7+timers %.1f%% system events %.1f%%\n",
++        fprintf(stderr,"R13: %u sampled slices, ARM9+timers %.1f%% ARM7+timers %.1f%% system events %.1f%%\n",
 +                sampled,phase9*scale,phase7*scale,systemTicks*scale);
 +        if (ProfileFrames)
 +        {
 +            const double ms = 1e-6 / ProfileFrames;
-+            fprintf(stderr, "R12: sampled event ms/frame HBlank %.3f, other LCD %.3f, SPU %.3f, other %.3f\n",
++            fprintf(stderr, "R13: sampled event ms/frame HBlank %.3f, other LCD %.3f, SPU %.3f, other %.3f\n",
 +                    armTicksToNs(EventTicks[0])*ms, armTicksToNs(EventTicks[1])*ms,
 +                    armTicksToNs(EventTicks[2])*ms, armTicksToNs(EventTicks[3])*ms);
 +            for (auto& ticks : EventTicks) ticks = 0;
-+            fprintf(stderr, "R12: display ms/frame A %.3f, B %.3f, sprites %.3f; included in A/B: GetLine %.3f, VRAM %.3f\n",
++            fprintf(stderr, "R13: display ms/frame A %.3f, B %.3f, sprites %.3f; included in A/B: GetLine %.3f, VRAM %.3f\n",
 +                    armTicksToNs(DisplayTicks[0])*ms, armTicksToNs(DisplayTicks[1])*ms,
 +                    armTicksToNs(DisplayTicks[2])*ms, armTicksToNs(DisplayTicks[3])*ms,
 +                    armTicksToNs(DisplayTicks[4])*ms);
