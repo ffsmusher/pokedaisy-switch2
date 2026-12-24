@@ -1,3 +1,111 @@
+--- a/src/NDS.h
++++ b/src/NDS.h
+@@ -498,6 +498,11 @@
+ protected:
+     void InitTimings();
+     u32 SchedListMask;
++    // Derived only. Zero forces a refresh after any scheduler mutation.
++    u64 NextDeadline = 0;
++    bool ProfileEvents = false;
++    u64 EventTicks[4] {};
++    unsigned ProfileFrames = 0;
+     u64 SysTimestamp;
+     u8 WRAMCnt;
+     u8 PostFlag9;
+--- a/src/GPU2D_Soft.cpp
++++ b/src/GPU2D_Soft.cpp
+@@ -17,6 +17,7 @@
+ */
+ 
+ #include "GPU2D_Soft.h"
++#include <arm_neon.h>
+ #include "GPU.h"
+ #include "GPU3D.h"
+ 
+@@ -741,12 +742,12 @@
+ 
+     if (!GPU.GPU3D.IsRendererAccelerated())
+     {
+-        for (int i = 0; i < 256; i++)
++        // Only composite if forced blending or a first-target effect is possible.
++        const u32 blend = CurUnit->BlendCnt;
++        if ((blend & 0x3F00) || ((blend & 0x3F) && (blend & 0xC0) > 0x40))
+         {
+-            u32 val1 = BGOBJLine[i];
+-            u32 val2 = BGOBJLine[256+i];
+-
+-            BGOBJLine[i] = ColorComposite(i, val1, val2);
++            for (int i = 0; i < 256; i++)
++                BGOBJLine[i] = ColorComposite(i, BGOBJLine[i], BGOBJLine[256+i]);
+         }
+     }
+     else
+@@ -1531,45 +1532,26 @@
+     u32* objLine = OBJLine[CurUnit->Num];
+     u16* pal = (u16*)&GPU.Palette[CurUnit->Num ? 0x600 : 0x200];
+ 
+-    if (CurUnit->DispCnt & 0x80000000)
+-    {
+-        u16* extpal = CurUnit->GetOBJExtPal();
+-
+-        for (u32 i = 0; i < 256; i++)
+-        {
+-            if ((objLine[i] & 0x70000) != prio) continue;
+-            if (!(WindowMask[i] & 0x10))        continue;
+-
+-            u16 color;
+-            u32 pixel = objLine[i];
+-
+-            if (pixel & 0x8000)
+-                color = pixel & 0x7FFF;
+-            else if (pixel & 0x1000)
+-                color = pal[pixel & 0xFF];
+-            else
+-                color = extpal[pixel & 0xFFF];
+-
+-            drawPixel(&BGOBJLine[i], color, pixel & 0xFF000000);
+-        }
+-    }
+-    else
+-    {
+-        // optimized no-extpal version
+-
+-        for (u32 i = 0; i < 256; i++)
+-        {
+-            if ((objLine[i] & 0x70000) != prio) continue;
+-            if (!(WindowMask[i] & 0x10))        continue;
+-
+-            u16 color;
+-            u32 pixel = objLine[i];
+-
+-            if (pixel & 0x8000)
+-                color = pixel & 0x7FFF;
+-            else
+-                color = pal[pixel & 0xFF];
+-
++    u16* extpal = (CurUnit->DispCnt & 0x80000000) ? CurUnit->GetOBJExtPal() : nullptr;
++    const auto mask = vdupq_n_u32(0x70000);
++    const auto wanted = vdupq_n_u32(prio);
++    for (unsigned x = 0; x < 256; x += 8)
++    {
++        // Pack eight lane comparisons into bytes, low pixel first on Switch.
++        const auto lo = vceqq_u32(vandq_u32(vld1q_u32(objLine+x), mask), wanted);
++        const auto hi = vceqq_u32(vandq_u32(vld1q_u32(objLine+x+4), mask), wanted);
++        const auto halves = vcombine_u16(vmovn_u32(lo), vmovn_u32(hi));
++        u64 hits = vget_lane_u64(vreinterpret_u64_u8(vmovn_u16(halves)), 0);
++        hits &= 0x0101010101010101ULL;
++        while (hits)
++        {
++            const unsigned i = x + (__builtin_ctzll(hits) >> 3);
++            hits &= hits - 1;
++            if (!(WindowMask[i] & 0x10)) continue;
++            const u32 pixel = objLine[i];
++            const u16 color = (pixel & 0x8000) ? (pixel & 0x7FFF)
++                            : (!extpal || (pixel & 0x1000)) ? pal[pixel & 0xFF]
++                            : extpal[pixel & 0xFFF];
+             drawPixel(&BGOBJLine[i], color, pixel & 0xFF000000);
+         }
+     }
 --- a/src/ARMJIT.h
 +++ b/src/ARMJIT.h
 @@ -62,7 +62,13 @@
@@ -112,17 +220,89 @@
  #include <stdio.h>
  #include <string.h>
  #include <inttypes.h>
-@@ -935,6 +936,9 @@
+@@ -823,20 +824,16 @@
+ 
+ u64 NDS::NextTarget()
+ {
+-    u64 minEvent = UINT64_MAX;
+-
+-    u32 mask = SchedListMask;
+-    for (int i = 0; i < Event_MAX; i++)
++    if (!NextDeadline)
+     {
+-        if (!mask) break;
+-        if (mask & 0x1)
++        NextDeadline = UINT64_MAX;
++        for (u32 mask = SchedListMask; mask; mask &= mask - 1)
+         {
+-            if (SchedList[i].Timestamp < minEvent)
+-                minEvent = SchedList[i].Timestamp;
++            const unsigned id = __builtin_ctz(mask);
++            NextDeadline = std::min(NextDeadline, SchedList[id].Timestamp);
+         }
+-
+-        mask >>= 1;
+     }
++    const u64 minEvent = NextDeadline;
+ 
+     u64 max = SysTimestamp + kMaxIterationCycles;
+ 
+@@ -850,24 +847,26 @@
+ {
+     SysTimestamp = timestamp;
+ 
+-    u32 mask = SchedListMask;
+-    for (int i = 0; i < Event_MAX; i++)
++    // Keep original snapshot semantics and ascending event order.
++    if (timestamp < NextDeadline) return;
++    NextDeadline = 0;
++    for (u32 mask = SchedListMask; mask; mask &= mask - 1)
+     {
+-        if (!mask) break;
+-        if (mask & 0x1)
++        const unsigned i = __builtin_ctz(mask);
++        SchedEvent& evt = SchedList[i];
++        if (evt.Timestamp > SysTimestamp) continue;
++        SchedListMask &= ~(1u << i);
++        EventFunc func = evt.Funcs[evt.FuncID];
++        if (!ProfileEvents)
++            func(evt.That, evt.Param);
++        else
+         {
+-            SchedEvent& evt = SchedList[i];
+-
+-            if (evt.Timestamp <= SysTimestamp)
+-            {
+-                SchedListMask &= ~(1<<i);
+-
+-                EventFunc func = evt.Funcs[evt.FuncID];
+-                func(evt.That, evt.Param);
+-            }
++            const unsigned bucket = i == Event_LCD ? (evt.FuncID == 0 ? 0 : 1)
++                                  : i == Event_SPU ? 2 : 3;
++            const u64 start = armGetSystemTick();
++            func(evt.That, evt.Param);
++            EventTicks[bucket] += armGetSystemTick() - start;
+         }
+-
+-        mask >>= 1;
+     }
+ }
+ 
+@@ -935,6 +934,12 @@
  {
      Current = this;
  
 +    // Sample a small fraction of time slices. DMA and stalls count with their CPU.
 +    static u64 phase9=0, phase7=0, systemTicks=0;
 +    static unsigned sampled=0, countdown=127, reportFrames=0;
++    NextDeadline = 0;
++    ProfileEvents = (reportFrames % 17 == 0);
++    if (ProfileEvents) ++ProfileFrames;
      FrameStartTimestamp = SysTimestamp;
  
      GPU.TotalScanlines = 0;
-@@ -987,6 +991,9 @@
+@@ -987,6 +992,9 @@
  
              while (Running && GPU.TotalScanlines==0)
              {
@@ -132,7 +312,7 @@
                  u64 target = NextTarget();
                  ARM9Target = target << ARM9ClockShift;
                  CurCPU = 0;
-@@ -1020,6 +1027,7 @@
+@@ -1020,6 +1028,7 @@
  
                  target = ARM9Timestamp >> ARM9ClockShift;
                  CurCPU = 1;
@@ -140,7 +320,7 @@
  
                  while (ARM7Timestamp < target)
                  {
-@@ -1045,7 +1053,12 @@
+@@ -1045,7 +1054,12 @@
                      RunTimers(1);
                  }
  
@@ -153,18 +333,43 @@
  
                  if (CPUStop & CPUStop_Sleep)
                  {
-@@ -1067,6 +1080,12 @@
+@@ -1067,6 +1081,21 @@
          break;
      }
  
 +    if (++reportFrames==300) {
 +        const double scale=100.0 / (phase9+phase7+systemTicks+1);
-+        fprintf(stderr,"R10: %u sampled slices, ARM9+timers %.1f%% ARM7+timers %.1f%% system events %.1f%%\n",
++        fprintf(stderr,"R11: %u sampled slices, ARM9+timers %.1f%% ARM7+timers %.1f%% system events %.1f%%\n",
 +                sampled,phase9*scale,phase7*scale,systemTicks*scale);
++        if (ProfileFrames)
++        {
++            const double ms = 1e-6 / ProfileFrames;
++            fprintf(stderr, "R11: sampled event ms/frame HBlank %.3f, other LCD %.3f, SPU %.3f, other %.3f\n",
++                    armTicksToNs(EventTicks[0])*ms, armTicksToNs(EventTicks[1])*ms,
++                    armTicksToNs(EventTicks[2])*ms, armTicksToNs(EventTicks[3])*ms);
++            for (auto& ticks : EventTicks) ticks = 0;
++            ProfileFrames = 0;
++        }
 +        phase9=phase7=systemTicks=0; sampled=reportFrames=0;
 +    }
      // Signal to the SPU that it should read out the buffered audio from blip-buf to a buffer for the frontend to consume
      SPU.EndFrame();
+ 
+@@ -1159,6 +1188,7 @@
+     evt.FuncID = funcid;
+     evt.Param = param;
+ 
++    NextDeadline = 0;
+     SchedListMask |= (1<<id);
+ 
+     Reschedule(evt.Timestamp);
+@@ -1166,6 +1196,7 @@
+ 
+ void NDS::CancelEvent(u32 id)
+ {
++    NextDeadline = 0;
+     SchedListMask &= ~(1<<id);
+ }
  
 --- a/src/dolphin/Arm64Emitter.h
 +++ b/src/dolphin/Arm64Emitter.h
