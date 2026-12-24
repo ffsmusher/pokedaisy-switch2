@@ -1,5 +1,6 @@
 /* The library (library.h): the app's LibraryActivity drawn with the companion's pieces (3ds/core). */
 #include "library.h"
+#include "randomizer.h"
 #include "bug_report.h"
 #include "rom_zip.h"
 #include "pd_blocked.h"
@@ -122,7 +123,8 @@ static char dataDir[PATH_MAX], savesDir[PATH_MAX], stateFile[PATH_MAX], titlesFi
 static const struct lib_host *host;
 static struct pd_settings settings;
 static int page = P_GAMES, focus = F_GAMES, view = V_ALL, sortBy = S_NAME, railCursor, headerCursor;
-static bool grid = true, quit, menuOpen, closeAsk, importAsk;
+static bool grid = true, quit, menuOpen, closeAsk, importAsk, deleteAsk;
+static int deleteGame;
 static int menuHalf; // the game's menu in two columns (a short screen): the first column's rows, else 0
 // A seasonal theme's window opened: its one-time "a limited theme is here" notice (once a season, kept in library.txt).
 static bool seasonalAsk;
@@ -181,7 +183,7 @@ static const char *picked;
 
 /* What the last draw laid out under the pointer: the same rectangles it drew, so clicks need no second copy of the layout. */
 enum {
-  LIB_HIT_RAIL = 1, LIB_HIT_SORT, LIB_HIT_GRID, LIB_HIT_SEARCH, LIB_HIT_PILL, LIB_HIT_GAME, LIB_HIT_SETTING, LIB_HIT_TOOL, LIB_HIT_MENU, LIB_HIT_CLOSE, LIB_HIT_SORT_PICK, LIB_HIT_IMPORT,
+  LIB_HIT_RAIL = 1, LIB_HIT_SORT, LIB_HIT_GRID, LIB_HIT_SEARCH, LIB_HIT_PILL, LIB_HIT_GAME, LIB_HIT_SETTING, LIB_HIT_TOOL, LIB_HIT_MENU, LIB_HIT_CLOSE, LIB_HIT_SORT_PICK, LIB_HIT_IMPORT, LIB_HIT_DELETE,
   LIB_HIT_TOOL_ROW, LIB_HIT_TOOL_BUTTON, LIB_HIT_BACK, LIB_HIT_GROUP, LIB_HIT_LEGEND,
   LIB_HIT_RA_ROW, LIB_HIT_SEASONAL, LIB_HIT_CHEAT, LIB_HIT_BUG, LIB_HIT_LICENSES, LIB_HIT_RESTORE, LIB_HIT_SF, LIB_HIT_SETUP,
   LIB_HIT_PACK,
@@ -200,7 +202,7 @@ static int contentY, contentH, contentX, contentW;
  * A tool (TOOLS' cards) opens as a page of the window: the rail and the header stay, the header's arrow (B) goes back, and
  * the page itself is a band saying what to pick, a list and a row of buttons, at a readable width on a wide screen. The
  * pages share one list (its cursor and scroll) and the buttons below; each tool says what its rows are and what they do. */
-enum { TOOL_NONE = -1, TOOL_EDITOR, TOOL_TRADE, TOOL_PATCH, TOOL_COLLECTION, TOOL_PAL, TOOL_TRANSFER, TOOL_LINK, TOOL_RANDOMIZER, TOOL_COUNT };
+enum { TOOL_NONE = -1, TOOL_RANDOMIZER, TOOL_EDITOR, TOOL_TRADE, TOOL_PATCH, TOOL_COLLECTION, TOOL_PAL, TOOL_TRANSFER, TOOL_LINK, TOOL_COUNT };
 static int toolNow = TOOL_NONE;
 struct tool_row {
   char text[112], side[96];
@@ -2080,41 +2082,11 @@ static void tools_draw(struct pd_canvas *c) {
 
 /* ---- a tool opened, closed, its keys and the pointer ---- */
 
-static const char *const TOOL_NAMES[TOOL_COUNT] = {"SAVE EDITOR", "TRADE SAVES", "PATCH A ROM", "COLLECTION", "PAL PARK",
-                                                   "POKé TRANSFER", "LINK PLAY", "RANDOMIZER"};
+static const char *const TOOL_NAMES[TOOL_COUNT] = {"RANDOMIZER", "SAVE EDITOR", "TRADE SAVES", "PATCH A ROM", "COLLECTION", "PAL PARK",
+                                                   "POKé TRANSFER", "LINK PLAY"};
 static bool tool_saves(void) { return toolNow == TOOL_EDITOR || toolNow == TOOL_TRADE; }
 
-// Read-only source selection. No ROM or save is opened by this page.
-static int randomizerGames[MAX_GAMES], randomizerCount, randomizerPick;
-
-static void randomizer_open(void) {
-  randomizerCount = 0;
-  randomizerPick = -1;
-  for (int i = 0; i < gameCount && randomizerCount < MAX_GAMES; ++i)
-    if (games[i].console == C_GBA || games[i].console == C_DS)
-      randomizerGames[randomizerCount++] = i;
-}
-
-static void randomizer_select(void) {
-  if (tl.cursor >= 0 && tl.cursor < randomizerCount)
-    randomizerPick = tl.cursor;
-}
-
-static void randomizer_row(int i, struct tool_row *r) {
-  const struct game *game = &games[randomizerGames[i]];
-  snprintf(r->text, sizeof r->text, "%s", game->title);
-  snprintf(r->side, sizeof r->side, "%s", game->console == C_GBA ? "GBA" : "DS");
-  r->tick = i == randomizerPick ? 2 : 1;
-}
-
-static void randomizer_draw(struct pd_canvas *c) {
-  const struct tool_button select = {"SELECT", 0, true, !randomizerCount};
-  tool_page(c, "CHOOSE A GAME", "PREVIEW", randomizerCount, randomizer_row,
-            "No GBA or DS games found.", "Add a game to DATA/roms/ and reopen the library.",
-            randomizerPick < 0 ? "Select a game to preview. No files will change."
-                               : "Game selected. Randomization is not available yet.",
-            false, &select, 1);
-}
+#include "randomizer_ui.inc"
 
 static void tool_open(int tool) {
   toolNow = tool;
@@ -2140,7 +2112,8 @@ static void tool_close(void) {
     ds_close_saves();
     dsStage = DS_OFF;
   }
-  const bool patched = toolNow == TOOL_PATCH && patchStage == PS_DONE;
+  const bool patched = (toolNow == TOOL_PATCH && patchStage == PS_DONE) ||
+                       (toolNow == TOOL_RANDOMIZER && rz.stage == RAND_RESULT && rz.success);
   toolNow = TOOL_NONE;
   toolTyping = false;
   if (patched && host && host->rescan)
@@ -2149,6 +2122,7 @@ static void tool_close(void) {
 
 /* Leaving from the rail or with START: an open save with changes asks first (its answer is toolLib.quit). */
 static bool tool_leave(void) {
+  if (toolNow == TOOL_RANDOMIZER && rz.stage == RAND_BUSY) return false;
   if (tool_saves() && lib_saves_unsaved(&toolLib)) {
     lib_saves_ask_quit(&toolLib);
     return false;
@@ -2158,6 +2132,7 @@ static bool tool_leave(void) {
 }
 
 static void tool_back(void) {
+  if (toolNow == TOOL_RANDOMIZER) { randomizer_back(); return; }
   if (tool_saves()) {
     if (!lib_saves_busy(&toolLib))
       tool_close();
@@ -2189,7 +2164,7 @@ static void tool_button(int id) {
     else
       link_write();
   } else if (toolNow == TOOL_RANDOMIZER)
-    randomizer_select();
+    randomizer_button();
   else
     ds_next();
 }
@@ -2206,6 +2181,18 @@ static void tool_row_act(void) {
 }
 
 static void tool_keys(unsigned down) {
+  if (toolNow == TOOL_RANDOMIZER) {
+    if (rz.stage == RAND_BUSY) return;
+    if (down & (LIB_B | LIB_MENU)) { randomizer_back(); return; }
+    if ((down & LIB_START) || ((down & LIB_A) && rz.stage == RAND_RESULT)) {
+      randomizer_button();
+      return;
+    }
+    if (rz.stage == RAND_OPTIONS) {
+      if (down & LIB_X) rz.config.seed = (uint32_t)SDL_GetPerformanceCounter() % 1000000u;
+      if (down & (LIB_LEFT | LIB_RIGHT)) { randomizer_change(down & LIB_LEFT ? -1 : 1); return; }
+    }
+  }
   if (tool_saves()) {
     if (down & (LIB_START | LIB_MENU))
       tool_leave();
@@ -3922,12 +3909,13 @@ void library_open(char *const *paths, int count, const char *data, const char *s
 }
 
 void library_close(void) {
+  randomizer_join();
   // A closed library starts fresh if a host opens it again: no page or overlay left from the last one.
   toolNow = TOOL_NONE;
   toolTyping = false;
   ds_close_saves();
   dsStage = DS_OFF;
-  menuOpen = closeAsk = importAsk = seasonalAsk = cheatsOpen = cheatFormOpen = renameOpen = restoreOpen = packOpen = false;
+  menuOpen = closeAsk = deleteAsk = importAsk = seasonalAsk = cheatsOpen = cheatFormOpen = renameOpen = restoreOpen = packOpen = false;
   sfStage = SF_OFF;
   page = P_GAMES;
   focus = F_GAMES;
@@ -5009,7 +4997,7 @@ static void import_pick(void) {
 
 
 /* The game's B menu (PLAY / FAVORITE / CHEATS / IMPORT SAVE / RESTORE BACKUP / SAVE FOLDER / RENAME / REPLACE COVER / INFO / HIDE /
- * ADD TO DESKTOP / CANCEL): A, or a click on its row. */
+ * ADD TO DESKTOP / DELETE ROM / CANCEL): A, or a click on its row. */
 static const char *const SORT_NAMES[S_COUNT] = {"NAME", "LAST PLAYED", "DATE ADDED"};
 static void sort_choose(int v) {
   sortOpen = false;
@@ -5038,7 +5026,7 @@ static bool desktop_entries(void) {
 }
 
 /* The game menu's rows: TEXTURE PACK only for a 3DS game, ADD TO DESKTOP only where a desktop runs. */
-enum menu_row { M_PLAY, M_FAVORITE, M_CHEATS, M_IMPORT, M_RESTORE, M_SAVE_FOLDER, M_TEXTURES, M_RENAME, M_COVER, M_INFO, M_HIDE, M_DESKTOP, M_CANCEL, M_COUNT };
+enum menu_row { M_PLAY, M_FAVORITE, M_CHEATS, M_IMPORT, M_RESTORE, M_SAVE_FOLDER, M_TEXTURES, M_RENAME, M_COVER, M_INFO, M_HIDE, M_DESKTOP, M_DELETE, M_CANCEL, M_COUNT };
 static enum menu_row menuRows[M_COUNT];
 static int menu_rows(void) {
   int n = 0;
@@ -5314,6 +5302,23 @@ static void rename_done(bool keep) {
   relist();
 }
 
+static void delete_choose(bool confirmed) {
+  deleteAsk = false;
+  if (!confirmed) return;
+  // Use the selected library entry's actual file, never its title or an archive member.
+  if (deleteGame < 0 || deleteGame >= gameCount || !host || !host->rescan) {
+    say("Cannot delete this ROM");
+    return;
+  }
+  const char *path = games[deleteGame].path;
+  struct stat st;
+  if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || unlink(path) != 0) {
+    say("Could not delete file. Check the SD card.");
+    return;
+  }
+  host->rescan();
+}
+
 static void menu_choose(void) {
   if (selected < 0 || selected >= shownCount) {
     menuOpen = false;
@@ -5364,6 +5369,11 @@ static void menu_choose(void) {
     return;
   case M_INFO:
     info_open(g);
+    break;
+  case M_DELETE:
+    deleteGame = shown[selected];
+    menuCursor = 0; // Cancel
+    deleteAsk = true;
     break;
   case M_HIDE:
     g->hidden = true; // the app's HIDE: SETTINGS > HIDDEN GAMES brings it back
@@ -5518,6 +5528,15 @@ void library_keys(unsigned down) {
       cheatsOpen = false;
       SDL_StopTextInput();
     }
+    return;
+  }
+  if (deleteAsk) {
+    if (down & (LIB_B | LIB_START | LIB_MENU))
+      delete_choose(false);
+    else if (down & (LIB_UP | LIB_DOWN | LIB_LEFT | LIB_RIGHT))
+      menuCursor ^= 1;
+    else if (down & LIB_A)
+      delete_choose(menuCursor == 1);
     return;
   }
   if (importAsk) {
@@ -6233,7 +6252,7 @@ static void draw_games(struct pd_canvas *c) {
   if (!shownCount) {
     int f = pd_list_box(c, contentX, contentY, contentW, 44);
     pd_text_fit(c, contentX + f + 8, contentY + 14, contentW - 2 * f - 16,
-                pd_tr(*query ? "No games found." : gameCount ? "No games in this view yet." : "No Pokemon games found. Put them in roms/ beside PokeDaisy."),
+                pd_tr(*query ? "No games found." : gameCount ? "No games in this view yet." : "No Pokémon games found. Put them in roms/ beside PokeDaisy."),
                 PD_LABEL, PD_LABEL_SHADOW);
     return;
   }
@@ -6487,12 +6506,13 @@ static void draw_retro(struct pd_canvas *c) { (void)c; }
 static int toolsTotal;
 static void draw_tools(struct pd_canvas *c) {
   static const char *const BLURBS[TOOL_COUNT] = {
+      "Randomize a copy of a GB, GBC, GBA or DS game.",
       "Party, PC boxes, bag, money and the Pokédex.", "Trade Pokémon between two of your saves.",
       "Pick a .bps, then its ROM, then where the patched copy goes.", "Every Pokémon across your GBA, Gen 4 and Gen 5 saves.",
       "Move GBA Pokémon into a Gen 4 save.", "Move Gen 4 Pokémon into a Gen 5 save.",
-      "Play two to four GBA games linked by a cable.", "Preview game selection for the GBA and DS randomizer."};
-  const struct pd_art *art[TOOL_COUNT] = {&LIB_ICON_EDIT, &LIB_ICON_TRADE, &LIB_ICON_GAMES, &LIB_ICON_SETTINGS,
-                                          &LIB_ICON_GAMES, &LIB_ICON_TRADE, &LIB_ICON_GAMES, &LIB_ICON_SETTINGS};
+      "Play two to four GBA games linked by a cable."};
+  const struct pd_art *art[TOOL_COUNT] = {&LIB_ICON_SETTINGS, &LIB_ICON_EDIT, &LIB_ICON_TRADE, &LIB_ICON_GAMES, &LIB_ICON_SETTINGS,
+                                          &LIB_ICON_GAMES, &LIB_ICON_TRADE, &LIB_ICON_GAMES};
   const int n = TOOL_COUNT, h = 56, gap = 8, total = n * (h + gap) - gap;
   if (toolCursor < 0)
     toolCursor = 0;
@@ -6893,7 +6913,7 @@ static void draw_licenses(struct pd_canvas *c) {
   }
 }
 
-bool library_dimmed(void) { return licensesOpen || menuOpen || closeAsk || bugAsk || sfStage || setupOpen || sortOpen || infoOpen || importAsk || seasonalAsk || cheatsOpen || cheatFormOpen || renameOpen || restoreOpen || packOpen; }
+bool library_dimmed(void) { return licensesOpen || menuOpen || closeAsk || bugAsk || sfStage || setupOpen || sortOpen || infoOpen || deleteAsk || importAsk || seasonalAsk || cheatsOpen || cheatFormOpen || renameOpen || restoreOpen || packOpen; }
 
 /* The shared editor says its keys as one line ("A: PICK   L R: BOXES"): the same line as the list's round buttons and
  * key caps. What doesn't fit is left out, the last one (the way back) never. */
@@ -6952,7 +6972,7 @@ static void hint_legend(struct pd_canvas *c, const char *hint) {
 void library_draw_top(struct pd_canvas *c, uint32_t clear) {
   pd_fill(c, 0, 0, c->w, c->h, clear);
   // The button legend, floating bottom right (the launcher's ButtonLegend).
-  if (!licensesOpen && !menuOpen && !closeAsk && !bugAsk && !sfStage && !setupOpen && !sortOpen && !infoOpen && !importAsk && !seasonalAsk && !cheatsOpen &&
+  if (!licensesOpen && !menuOpen && !closeAsk && !bugAsk && !sfStage && !setupOpen && !sortOpen && !infoOpen && !deleteAsk && !importAsk && !seasonalAsk && !cheatsOpen &&
       !cheatFormOpen && !renameOpen && !restoreOpen && !packOpen) {
     static const struct legend { char key; const char *label; unsigned act; } GAMES_LEGEND[] = {{'A', "OPEN", LIB_A}, {'B', "OPTIONS", LIB_B}, {'Y', "SETTINGS", LIB_Y}},
       PAGE_LEGEND[] = {{'A', "CHOOSE", LIB_A}, {'B', "BACK", LIB_B}};
@@ -7031,7 +7051,7 @@ void library_draw_top(struct pd_canvas *c, uint32_t clear) {
     const struct game *g = &games[shown[selected]];
     const int rowsN = menu_rows();
     const char *const names[M_COUNT] = {"PLAY",   g->fav ? "UNFAVORITE" : "FAVORITE", "CHEATS", "IMPORT SAVE", "RESTORE BACKUP",
-                                        "SAVE FOLDER", "TEXTURE PACK", "RENAME", "REPLACE COVER", "INFO", "HIDE", "ADD TO DESKTOP", "CANCEL"};
+                                        "SAVE FOLDER", "TEXTURE PACK", "RENAME", "REPLACE COVER", "INFO", "HIDE", "ADD TO DESKTOP", "DELETE ROM", "CANCEL"};
     const char *rows[M_COUNT];
     for (int i = 0; i < rowsN; i++)
       rows[i] = names[menuRows[i]];
@@ -7141,6 +7161,17 @@ void library_draw_top(struct pd_canvas *c, uint32_t clear) {
     int f = window(c, x, y, w, h, pd_tr("SORT BY"), SORT_NAMES, S_COUNT, menuCursor);
     for (int i = 0; i < S_COUNT; i++)
       hit_add(x + f + 2, y + f + 4 + 24 + i * 24, w - 2 * f - 4, 22, LIB_HIT_SORT_PICK, i);
+  }
+  if (deleteAsk) {
+    const struct game *g = &games[deleteGame];
+    const char *ext = strrchr(g->file, '.');
+    bool archive = ext && (!strcasecmp(ext, ".zip") || !strcasecmp(ext, ".7z"));
+    const char *rows[] = {g->file, "Permanent. Saves are kept.", "CANCEL", "DELETE"};
+    int w = c->w < 408 ? c->w - 8 : 400, h = 2 * 6 + 24 + 4 * 24 + 4;
+    int x = (c->w - w) / 2, y = (c->h - h) / 2;
+    int f = window(c, x, y, w, h, archive ? "DELETE ENTIRE ARCHIVE?" : "DELETE ROM?", rows, 4, menuCursor + 2);
+    for (int i = 0; i < 2; i++)
+      hit_add(x + f + 2, y + f + 4 + (3 + i) * 24, w - 2 * f - 4, 22, LIB_HIT_DELETE, i);
   }
   if (importAsk) {
     const char *rows[2] = {"IMPORT", "CANCEL"};
@@ -7356,7 +7387,7 @@ void library_search_key(int key) {
 }
 
 bool library_search_shortcut(int sym) {
-  if (sym != '/' || searchOpen || cheatFormOpen || renameOpen || restoreOpen || packOpen || page != P_GAMES || toolNow != TOOL_NONE || menuOpen || closeAsk || importAsk || bugAsk || sfStage || setupOpen ||
+  if (sym != '/' || searchOpen || cheatFormOpen || renameOpen || restoreOpen || packOpen || page != P_GAMES || toolNow != TOOL_NONE || menuOpen || closeAsk || deleteAsk || importAsk || bugAsk || sfStage || setupOpen ||
       sortOpen || infoOpen || seasonalAsk || cheatsOpen)
     return false;
   searchOpen = true;
@@ -7365,7 +7396,7 @@ bool library_search_shortcut(int sym) {
 }
 
 void library_menu_at(int x, int y) {
-  if (menuOpen || closeAsk || sortOpen || infoOpen || bugAsk || sfStage || setupOpen || importAsk || seasonalAsk || cheatsOpen || cheatFormOpen ||
+  if (menuOpen || closeAsk || sortOpen || infoOpen || bugAsk || sfStage || setupOpen || deleteAsk || importAsk || seasonalAsk || cheatsOpen || cheatFormOpen ||
       renameOpen || restoreOpen || packOpen || page != P_GAMES)
     return;
   int under = hit_under(x, y);
@@ -7466,6 +7497,13 @@ void library_pointer(int x, int y, bool click, int wheel) {
       return;
     }
     if (wheel)
+      cursor_wheel(&menuCursor, wheel, 2);
+    return;
+  }
+  if (deleteAsk) {
+    if (click)
+      delete_choose(h && h->action == LIB_HIT_DELETE && h->arg == 1);
+    else if (wheel)
       cursor_wheel(&menuCursor, wheel, 2);
     return;
   }
@@ -7631,7 +7669,7 @@ void library_hover(int x, int y) {
     return;
   const struct lib_hit *h = &libHits[under];
   if (library_dimmed()) {
-    if (h->action == LIB_HIT_MENU || h->action == LIB_HIT_CLOSE || h->action == LIB_HIT_SORT_PICK || h->action == LIB_HIT_IMPORT ||
+    if (h->action == LIB_HIT_MENU || h->action == LIB_HIT_CLOSE || h->action == LIB_HIT_SORT_PICK || h->action == LIB_HIT_DELETE || h->action == LIB_HIT_IMPORT ||
         h->action == LIB_HIT_SEASONAL || h->action == LIB_HIT_BUG || h->action == LIB_HIT_RESTORE || h->action == LIB_HIT_SF ||
         h->action == LIB_HIT_SETUP || h->action == LIB_HIT_PACK)
       menuCursor = h->arg;

@@ -56,7 +56,7 @@ string(REGEX MATCH "\"[^\"]+\"" POCKET_VERSION "${POCKET_VERSION_LINE}")
 string(REPLACE "\"" "" PD_VERSION_TEXT "${POCKET_VERSION}")
 
 # No web.c: the web companion is a server, and this build opens no socket (web_off.c answers "off").
-add_executable(pokedaisy ../linux/main.c ../linux/library.c ../linux/test_runs.c ../linux/cover_png.c ../linux/side_bars.c ../linux/rom_zip.c ../linux/texture_pack.c
+add_executable(pokedaisy ../linux/main.c ../linux/library.c ../linux/randomizer.cpp ../linux/test_runs.c ../linux/cover_png.c ../linux/side_bars.c ../linux/rom_zip.c ../linux/texture_pack.c
   ../linux/shared_save.c ../linux/settings_file.c ../linux/pick.c ../linux/screenscraper.c ../linux/pc_json.c ../linux/status_bar.c ../linux/battery.c ../linux/web_off.c ../linux/static_cores.c ../linux/switch_host.c ../3ds/desktop/pd_png.c
   rename.c ${PD_CORE})
 target_include_directories(pokedaisy PRIVATE ../3ds/core ../linux ../third_party/mgba/src/platform/libretro)
