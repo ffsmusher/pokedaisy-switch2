@@ -93,7 +93,7 @@ pd_embed_licenses(pokedaisy
   "SIL Open Font License 1.1 (Fusion Pixel Font: the Chinese menus)" ${CMAKE_CURRENT_SOURCE_DIR}/../app/src/main/assets/fonts/LICENSE-PixelCJK.txt)
 
 # The Homebrew Menu's entry: our name, our icon (switch/make_icon.py), the version. Nothing of Nintendo's.
-nx_generate_nacp(pokedaisy.nacp NAME "PokeDaisy S2 R7" AUTHOR "PokeDaisy" VERSION "${PD_VERSION_TEXT}")
+nx_generate_nacp(pokedaisy.nacp NAME "PokeDaisy S2" AUTHOR "PokeDaisy" VERSION "${PD_VERSION_TEXT}")
 nx_create_nro(pokedaisy NACP pokedaisy.nacp ICON ${CMAKE_CURRENT_SOURCE_DIR}/icon.jpg)
 
 add_library(pd7 STATIC lzma/7zArcIn.c lzma/7zBuf.c lzma/7zBuf2.c lzma/7zCrc.c lzma/7zCrcOpt.c lzma/7zDec.c lzma/7zStream.c lzma/Bcj2.c lzma/Bra.c lzma/Bra86.c lzma/BraIA64.c lzma/CpuArch.c lzma/Delta.c lzma/Lzma2Dec.c lzma/LzmaDec.c lzma/Ppmd7.c lzma/Ppmd7Dec.c)

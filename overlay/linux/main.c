@@ -2856,6 +2856,8 @@ static void options_from_variables(const struct retro_variable *v) {
 static enum retro_pixel_format pixelFormat = RETRO_PIXEL_FORMAT_0RGB1555;
 static struct retro_system_av_info av;
 static SDL_Texture *frameTexture;
+static bool dsTextureValid;
+static unsigned dsReused,dsUploads;
 static int textureW, textureH, frameW, frameH;
 static int stateAsked;              // PD_ENV_HOST_STATE: 1 = save, 2 = load, done after the core's frame
 static char stateThere[PATH_MAX * 2];   // this game's state file
@@ -3155,6 +3157,7 @@ static void frame_texture(void) {
   // A hardware core's frame is read back as RGBA bytes, which SDL reads as ABGR8888; the software cores fill 0RGB1555 /
   // RGB565 / XRGB8888 words. Always a format without alpha: the DS cores leave the top byte 0, an opaque copy writes it
   // into the window as its alpha, and a TrimUI's screen showed that as black (the game only came through behind a menu).
+  dsTextureValid=false;
   frameTexture = SDL_CreateTexture(renderer,
                                    hwOn ? SDL_PIXELFORMAT_BGR888
                                    : pixelFormat == RETRO_PIXEL_FORMAT_XRGB8888 ? SDL_PIXELFORMAT_RGB888
@@ -3778,7 +3781,15 @@ static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch
   if (!data || !frameTexture) // a dupe: the last frame stays
     return;
   SDL_Rect r = {0, 0, (int)w, (int)h};
-  SDL_UpdateTexture(frameTexture, &r, data, (int)pitch);
+  const bool dsPacked=coreIsDs && pixelFormat==RETRO_PIXEL_FORMAT_XRGB8888 && pitch==(size_t)w*4;
+  if(dsPacked && dsTextureValid && frameCopy && frameCopyW==(int)w && frameCopyH==(int)h &&
+     frameW==(int)w && frameH==(int)h && !memcmp(frameCopy,data,pitch*h)) {
+    ++dsReused;
+    return;
+  }
+  int uploadResult=SDL_UpdateTexture(frameTexture, &r, data, (int)pitch);
+  dsTextureValid=dsPacked && uploadResult==0;
+  if(coreIsDs) ++dsUploads;
   // SHADERS draws from the picture at the window's pixels: keep this frame's (XRGB8888, the DS core's).
   if (pixelFormat == RETRO_PIXEL_FORMAT_XRGB8888) {
     const size_t need = (size_t)w * h;
@@ -3788,7 +3799,8 @@ static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch
       frameCopyCap = frameCopy ? (int)need : 0;
     }
     if (frameCopy) {
-      for (unsigned y = 0; y < h; y++)
+      if(dsPacked) memcpy(frameCopy,data,pitch*h);
+      else for (unsigned y = 0; y < h; y++)
         memcpy(frameCopy + (size_t)y * w, (const uint8_t *)data + (size_t)y * pitch, (size_t)w * 4);
       frameCopyW = (int)w;
       frameCopyH = (int)h;
@@ -5276,6 +5288,12 @@ static void perf_frame(uint64_t start, double hz) {
             n, secs, frames / secs, ffNow ? ", FF" : "", emus / n, sum / n, presents / n, worst, late, screenHz,
             vsyncPaced ? "paced by the screen" : "paced by the timer", audio ? SDL_GetQueuedAudioSize(audio) : 0,
             coreIsDs && dsModeName ? ", DS " : "", coreIsDs && dsModeName ? dsModeName : "");
+    if(coreIsDs) {
+      extern void pd_jit_report(unsigned);
+      pd_jit_report(n);
+      fprintf(stderr,"R10: %u texture uploads, %u identical frames reused\n",dsUploads,dsReused);
+      dsUploads=dsReused=0;
+    }
     if (rewindWindowMs > 0) {
       fprintf(stderr, "perf: rewind %.2f ms a frame (%d states, %.1f MB, one every %d frames)\n", rewindWindowMs / n,
               rewindCount, rewindBytes / 1048576.0, rewindEvery);
@@ -6096,7 +6114,9 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
   }
   // DS uses L2 for the Companion and R2 for screen switching. Keep the host's DS bindings separate.
   const bool dsGame = strstr(coreName, "_ds_") != NULL;
+  dsTextureValid=false; dsReused=dsUploads=0;
   coreIsDs = dsGame;
+  if(dsGame) pd_switch_spread_cores();
   web_set_game(dsGame);
   const bool dsMelonCore = !strcmp(coreName, DS_CORE_MELON);
 #ifdef PD_SWITCH
@@ -8864,7 +8884,7 @@ int main(int argc, char **argv) {
   if (!rom && pd_test_run_start(root, romsDir, testGame, sizeof testGame, &frames))
     rom = testGame;
 #ifdef PD_SWITCH
-  pd_checkpoint("using default CPU scheduling");
+  pd_checkpoint("R10 DS scheduling");
 #endif
   // The app's RETRO look for the host's own windows (its menu, HOTKEYS, KEYBOARD, the game list), as the cores draw
   // the companion: the game list applies the player's THEME and DARK MODE over it (library.c's pd_look_apply).

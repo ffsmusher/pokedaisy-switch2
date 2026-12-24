@@ -4,7 +4,7 @@ from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
 
 dist = Path(__file__).resolve().parent / "dist"
-[nro] = (dist / "switch").glob("*/*.nro")
+nro = dist / "switch" / "pokedaisy" / "pokedaisy.nro"
 data = nro.read_bytes()
 offset = int.from_bytes(data[24:28], "little")
 if data[16:20] != b"NRO0" or offset < 128 or data[offset:offset + 4] != b"ASET":

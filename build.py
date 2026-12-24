@@ -38,8 +38,8 @@ for dep in mgba zlib melonds dsperate dsperate-lr nested; do
 done
 cp -R /overlay/. .
 python3 build-switch2.py
-mkdir -p /out/switch/pokedaisy-r7
-cp build/switch2/pokedaisy.nro /out/switch/pokedaisy-r7/pokedaisy-r7.nro
+mkdir -p /out/switch/pokedaisy
+cp build/switch2/pokedaisy.nro /out/switch/pokedaisy/pokedaisy.nro
 """
 subprocess.run(["docker", "run", "--rm", "--network=none", "--pull=never",
                 "-v", f"{cache}:/cache:ro", "-v", f"{root / 'overlay'}:/overlay:ro",

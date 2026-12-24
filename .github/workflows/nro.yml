@@ -92,7 +92,7 @@ jobs:
         run: |
           sha256sum --check SHA256SUMS.txt
           gh release create "$TAG" --verify-tag --title "PokeDaisy Switch 2 $TAG" \
-            --notes "Download the NRO and put it in its own folder under /switch/ on your SD card.
+            --notes "Download the NRO and save it as /switch/pokedaisy/pokedaisy.nro on your SD card.
 
           Based on PokeDaisy by Lidor Itzhari - https://pokedaisy.com" \
             ./*.nro

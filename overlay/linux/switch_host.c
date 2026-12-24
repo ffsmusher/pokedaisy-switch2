@@ -91,19 +91,40 @@ bool pd_switch_init(const char *dataDir) {
  * idle. The main thread (the emulation and the drawing) moves to core 1 here, before SDL makes its threads, which stay on
  * core 0 with libnx's own; the DS core puts its 3D thread on core 2 (pk_nds_platform.cpp's Thread_Create).
  * POCKET_SWITCH_CORES=0 (a test run's `env`) leaves everything on core 0, to compare. */
+static u64 pubTicks, pubCount;
+static unsigned dsCpu[4];
+static u64 wideWaitTicks;
+void pd_ds_worker(int slot) {
+  if(slot<0 || slot>3) return;
+  u64 allowed=0;
+  unsigned core=2+slot;
+  bool moved=false;
+  if (R_SUCCEEDED(svcGetInfo(&allowed,InfoType_CoreMask,CUR_PROCESS_HANDLE,0)) && (allowed & (1u<<core)))
+    moved=R_SUCCEEDED(svcSetThreadCoreMask(CUR_THREAD_HANDLE,core,1u<<core));
+  __atomic_store_n(&dsCpu[slot], 1u+(unsigned)svcGetCurrentProcessorNumber()+(moved?0:100), __ATOMIC_RELEASE);
+}
+void pd_wide_wait(u64 ticks) { __atomic_fetch_add(&wideWaitTicks,ticks,__ATOMIC_RELAXED); }
+
+void pd_jit_report(unsigned n) {
+  fprintf(stderr,"R10: %llu JIT publications, %.3f ms/frame spent publishing, main CPU %d\n",
+    (unsigned long long)pubCount, (double)armTicksToNs(pubTicks)/1e6/n,(int)svcGetCurrentProcessorNumber());
+  int cores[4];
+  for(int i=0;i<4;i++) cores[i]=(int)__atomic_load_n(&dsCpu[i],__ATOMIC_ACQUIRE)-1;
+  u64 wait=__atomic_exchange_n(&wideWaitTicks,0,__ATOMIC_RELAXED);
+  fprintf(stderr,"R10: 3D CPU %d, widescreen CPUs %d/%d/%d (-1 inactive, +100 fallback), waits %.3f ms/frame\n",
+    cores[0],cores[1],cores[2],cores[3],(double)armTicksToNs(wait)/1e6/n);
+  pubTicks=pubCount=0;
+}
 void pd_switch_spread_cores(void) {
-  const char *env = getenv("POCKET_SWITCH_CORES");
-  if (env && !strcmp(env, "0")) {
-    fprintf(stderr, "Switch: every thread on core 0 (POCKET_SWITCH_CORES=0)\n");
-    return;
+  u64 allowed=0;
+  int before=svcGetCurrentProcessorNumber();
+  pubTicks=pubCount=0;
+  Result rc=svcGetInfo(&allowed,InfoType_CoreMask,CUR_PROCESS_HANDLE,0);
+  if(R_SUCCEEDED(rc) && (allowed&2) && (allowed&4)) {
+    rc=svcSetThreadCoreMask(CUR_THREAD_HANDLE,1,2);
   }
-  Result rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 1u << 1);
-  if (R_FAILED(rc))
-    fprintf(stderr, "Switch: the main thread stays on core %d (0x%x)\n", (int)svcGetCurrentProcessorNumber(),
-            (unsigned)rc);
-  else
-    fprintf(stderr, "Switch: the emulation and drawing on core %d, the sound on core 0\n",
-            (int)svcGetCurrentProcessorNumber());
+  fprintf(stderr,"R10: CPU mask %llx, emulation CPU %d -> %d, rc=%x\n",
+    (unsigned long long)allowed,before,(int)svcGetCurrentProcessorNumber(),(unsigned)rc);
 }
 
 /* host.log as the last one left: kept as host-previous.log when it was a game's (a "game:" line), so the game list's
@@ -270,7 +291,9 @@ void pd_publish(void *start,void *end){
   if(!live || a<base || b<a || b-base>dsjit.size){fprintf(stderr,"R4: invalid publish range\n");abort();}
   KaihenJitRange r={a-base,b-a};
   static bool first=true; if(first){first=false; fprintf(stderr, "R4: publishing first JIT range\n");}
+  u64 started=armGetSystemTick();
   Result rc=kaihenJitPublishRanges(&dsjit,&r,1);
+  pubTicks+=armGetSystemTick()-started; ++pubCount;
   if(R_FAILED(rc)){fprintf(stderr,"R4: publish failed 0x%x\n",rc);abort();}
 }
 enum pd_switch_ds_mode pd_switch_ds_mode(const char *dataDir) {

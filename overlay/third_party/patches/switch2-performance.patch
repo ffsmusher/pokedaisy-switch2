@@ -1,0 +1,192 @@
+--- a/src/ARMJIT.h
++++ b/src/ARMJIT.h
+@@ -62,7 +62,13 @@
+         if (CodeMemRegions[region][(localAddr & 0x7FFFFFF) / 512].Code & (1 << ((localAddr & 0x1FF) / 16)))
+             InvalidateByAddr(localAddr);
+     }
+-    JitBlockEntry LookUpBlock(u32 num, u64* entries, u32 offset, u32 addr) noexcept;
++    JitBlockEntry LookUpBlock(u32 num, u64* entries, u32 offset, u32 addr) noexcept
++    {
++        const u64 entry = entries[offset / 2];
++        if ((entry >> 32) == (addr | num))
++            return JITCompiler.AddEntryOffset(static_cast<u32>(entry));
++        return nullptr;
++    }
+     bool SetupExecutableRegion(u32 num, u32 blockAddr, u64*& entry, u32& start, u32& size) noexcept;
+     u32 LocaliseCodeAddress(u32 num, u32 addr) const noexcept;
+ 
+--- a/src/ARMJIT.cpp
++++ b/src/ARMJIT.cpp
+@@ -28,6 +28,7 @@
+ #include "Platform.h"
+ 
+ #include "ARMJIT_Internal.h"
++#include <cstring>
+ #include "ARMJIT_Memory.h"
+ #include "ARMJIT_Compiler.h"
+ #include "ARMJIT_Global.h"
+@@ -103,6 +104,12 @@
+         val = *(T*)&cpu->ITCM[addr & 0x7FFF];
+     else if ((addr & cpu->DTCMMask) == cpu->DTCMBase)
+         val = *(T*)&cpu->DTCM[addr & 0x3FFF];
++    else if (ConsoleType == 0 && (addr >> 24) == 2)
++    {
++        auto& machine = *NDS::Current;
++        const u32 offsetRAM = addr & machine.MainRAMMask;
++        std::memcpy(&val, machine.MainRAM + offsetRAM, sizeof(T));
++    }
+     else if (std::is_same<T, u32>::value)
+         val = NDS::Current->ARM9Read32(addr);
+     else if (std::is_same<T, u16>::value)
+@@ -123,7 +130,13 @@
+     addr &= ~(sizeof(T) - 1);
+ 
+     T val;
+-    if (std::is_same<T, u32>::value)
++    if (ConsoleType == 0 && (addr >> 24) == 2)
++    {
++        auto& machine = *NDS::Current;
++        const u32 offsetRAM = addr & machine.MainRAMMask;
++        std::memcpy(&val, machine.MainRAM + offsetRAM, sizeof(T));
++    }
++    else if (std::is_same<T, u32>::value)
+         val = NDS::Current->ARM7Read32(addr);
+     else if (std::is_same<T, u16>::value)
+         val = NDS::Current->ARM7Read16(addr);
+@@ -150,6 +163,15 @@
+     {
+         *(T*)&cpu->DTCM[addr & 0x3FFF] = val;
+     }
++    else if (ConsoleType == 0 && (addr >> 24) == 2)
++    {
++        auto& machine = *NDS::Current;
++        const u32 offsetRAM = addr & machine.MainRAMMask;
++        // Match NDS::ARM9Write*: invalidate translated code before changing RAM.
++        machine.JIT.CheckAndInvalidate<0, ARMJIT_Memory::memregion_MainRAM>(addr);
++        const T narrowed = static_cast<T>(val);
++        std::memcpy(machine.MainRAM + offsetRAM, &narrowed, sizeof(T));
++    }
+     else if (std::is_same<T, u32>::value)
+     {
+         NDS::Current->ARM9Write32(addr, val);
+@@ -169,7 +191,16 @@
+ {
+     addr &= ~(sizeof(T) - 1);
+ 
+-    if (std::is_same<T, u32>::value)
++    if (ConsoleType == 0 && (addr >> 24) == 2)
++    {
++        auto& machine = *NDS::Current;
++        const u32 offsetRAM = addr & machine.MainRAMMask;
++        // Match NDS::ARM7Write*: invalidate translated code before changing RAM.
++        machine.JIT.CheckAndInvalidate<1, ARMJIT_Memory::memregion_MainRAM>(addr);
++        const T narrowed = static_cast<T>(val);
++        std::memcpy(machine.MainRAM + offsetRAM, &narrowed, sizeof(T));
++    }
++    else if (std::is_same<T, u32>::value)
+         NDS::Current->ARM7Write32(addr, val);
+     else if (std::is_same<T, u16>::value)
+         NDS::Current->ARM7Write16(addr, val);
+@@ -1068,14 +1099,6 @@
+     }
+ }
+ 
+-JitBlockEntry ARMJIT::LookUpBlock(u32 num, u64* entries, u32 offset, u32 addr) noexcept
+-{
+-    u64* entry = &entries[offset / 2];
+-    if (*entry >> 32 == (addr | num))
+-        return JITCompiler.AddEntryOffset((u32)*entry);
+-    return NULL;
+-}
+-
+ void ARMJIT::blockSanityCheck(u32 num, u32 blockAddr, JitBlockEntry entry) noexcept
+ {
+     u32 localAddr = LocaliseCodeAddress(num, blockAddr);
+--- a/src/NDS.cpp
++++ b/src/NDS.cpp
+@@ -17,6 +17,7 @@
+ */
+ 
+ #include <assert.h>
++#include <switch/arm/counter.h>
+ #include <stdio.h>
+ #include <string.h>
+ #include <inttypes.h>
+@@ -935,6 +936,9 @@
+ {
+     Current = this;
+ 
++    // Sample a small fraction of time slices. DMA and stalls count with their CPU.
++    static u64 phase9=0, phase7=0, systemTicks=0;
++    static unsigned sampled=0, countdown=127, reportFrames=0;
+     FrameStartTimestamp = SysTimestamp;
+ 
+     GPU.TotalScanlines = 0;
+@@ -987,6 +991,9 @@
+ 
+             while (Running && GPU.TotalScanlines==0)
+             {
++                const bool sample = --countdown == 0;
++                u64 t0=0, t1=0, t2=0;
++                if (sample) { countdown=127; t0=armGetSystemTick(); }
+                 u64 target = NextTarget();
+                 ARM9Target = target << ARM9ClockShift;
+                 CurCPU = 0;
+@@ -1020,6 +1027,7 @@
+ 
+                 target = ARM9Timestamp >> ARM9ClockShift;
+                 CurCPU = 1;
++                if (sample) t1=armGetSystemTick();
+ 
+                 while (ARM7Timestamp < target)
+                 {
+@@ -1045,7 +1053,12 @@
+                     RunTimers(1);
+                 }
+ 
++                if (sample) t2=armGetSystemTick();
+                 RunSystem(target);
++                if (sample) {
++                    phase9+=t1-t0; phase7+=t2-t1; systemTicks+=armGetSystemTick()-t2;
++                    ++sampled;
++                }
+ 
+                 if (CPUStop & CPUStop_Sleep)
+                 {
+@@ -1067,6 +1080,12 @@
+         break;
+     }
+ 
++    if (++reportFrames==300) {
++        const double scale=100.0 / (phase9+phase7+systemTicks+1);
++        fprintf(stderr,"R10: %u sampled slices, ARM9+timers %.1f%% ARM7+timers %.1f%% system events %.1f%%\n",
++                sampled,phase9*scale,phase7*scale,systemTicks*scale);
++        phase9=phase7=systemTicks=0; sampled=reportFrames=0;
++    }
+     // Signal to the SPU that it should read out the buffered audio from blip-buf to a buffer for the frontend to consume
+     SPU.EndFrame();
+ 
+--- a/src/dolphin/Arm64Emitter.h
++++ b/src/dolphin/Arm64Emitter.h
+@@ -561,7 +561,7 @@
+   const u8* GetRWPtr();
+   u8* GetWriteableRWPtr();
+   void* GetRXPtr();
+-  u8* GetRXBase();
++  u8* GetRXBase() { return m_rxbase; }
+   void FlushIcache();
+   void FlushIcacheSection(u8* start, u8* end);
+ 
+--- a/src/dolphin/Arm64Emitter.cpp
++++ b/src/dolphin/Arm64Emitter.cpp
+@@ -350,10 +350,6 @@
+   return m_rxbase + m_code;
+ }
+ 
+-u8* ARM64XEmitter::GetRXBase()
+-{
+-  return m_rxbase;
+-}
+ 
+ void ARM64XEmitter::ReserveCodeSpace(u32 bytes)
+ {

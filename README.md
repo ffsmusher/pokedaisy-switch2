@@ -3,7 +3,7 @@
 Based on PokeDaisy by Lidor Itzhari - https://pokedaisy.com
 
 An unofficial Switch 2 homebrew port of [PokeDaisy 1.7.2](https://pokedaisy.com/releases/v1.7.2/).
-This repository contains the source changes for R7. The build downloads the upstream
+This repository contains the source changes for the Switch 2 port. The build downloads the upstream
 release and emulator sources, verifies their SHA-256 checksums, then applies the files
 under `overlay/`. No ROMs, saves, BIOS files, or console software are included.
 
@@ -11,19 +11,19 @@ under `overlay/`. No ROMs, saves, BIOS files, or console software are included.
 
 Start with a Switch 2 that already runs [kaiHEN](https://github.com/ouncebrew/kaihen).
 
-1. Open [Releases](https://github.com/ffsmusher/pokedaisy-switch2/releases/latest) and download **`pokedaisy-r7.nro`** under **Assets**.
-2. On your SD card, create `/switch/pokedaisy-r7/` and copy the NRO into it.
+1. Open [Releases](https://github.com/ffsmusher/pokedaisy-switch2/releases/latest) and download **`pokedaisy.nro`** under **Assets**.
+2. On your SD card, create `/switch/pokedaisy/` and copy the NRO into it.
 3. Inside that same folder, create `DATA/roms/` if it doesn't already exist.
 
 ## Add ROMs
 
-Copy your own game dumps to **`/switch/pokedaisy-r7/DATA/roms/`**. PokeDaisy looks for `DATA` beside the NRO, so keep them together.
+Copy your own game dumps to **`/switch/pokedaisy/DATA/roms/`**. PokeDaisy looks for `DATA` beside the NRO, so keep them together.
 
 ```text
 SD card root
 └── switch/
-    └── pokedaisy-r7/
-        ├── pokedaisy-r7.nro
+    └── pokedaisy/
+        ├── pokedaisy.nro
         └── DATA/
             └── roms/
                 ├── Example Game.gba
@@ -36,11 +36,13 @@ Supported files include Game Boy (`.gb`), Game Boy Color (`.gbc`), Game Boy Adva
 
 1. Safely eject the SD card and put it back in your powered-off Switch 2.
 2. With kaiHEN running, hold **R** while launching a game to open the Homebrew Menu.
-3. Select **PokeDaisy S2 R7**, then choose a game from the list.
+3. Select **PokeDaisy S2**, then choose a game from the list.
 
 If the list is empty, check that the ROMs are in `DATA/roms/` beside the NRO you launched. If you previously chose a custom ROM folder, check that folder instead. Close and reopen PokeDaisy after adding files.
 
-Back up saves before moving them between versions. Each installation uses its own data folder by default.
+### Updating an older installation
+
+Back up your existing `DATA` folder first. If your old app folder has a revision suffix and `/switch/pokedaisy/` does not exist, rename the old folder to `pokedaisy`. Replace the old NRO with `pokedaisy.nro` and keep `DATA` in place. If both folders exist, keep both backups and check your saves before merging them. Future updates only require replacing the NRO.
 
 ## Compatibility
 
@@ -49,7 +51,7 @@ Back up saves before moving them between versions. Each installation uses its ow
   opening a DS game to use the interpreter. A failed JIT startup can also trigger this fallback.
 - ZIP and 7z archives are supported. Use one game per archive. Encrypted files
   are unsupported. The ROM and its 7z solid block must each fit within 512 MiB.
-- R7 uses the ARM64 LZMA decoder and overlaps extraction and SD writes where possible.
+- The port uses the ARM64 LZMA decoder and overlaps extraction and SD writes where possible.
   Check `DATA/host.log` for timing and JIT status. Logs may include game names and paths.
   Review them before posting publicly.
 
@@ -66,7 +68,7 @@ Install Python 3.9 or newer and Docker with Linux containers. Build the
 python build.py
 ```
 
-The NRO lands in `dist/switch/pokedaisy-r7/pokedaisy-r7.nro`. Set `OUNCE_IMAGE`
+The NRO lands in `dist/switch/pokedaisy/pokedaisy.nro`. Set `OUNCE_IMAGE`
 to select another local image or `JOBS` to change the default of six build jobs.
 Downloads are cached in `.cache/`. The compilation container runs offline.
 The devkit image is selected by tag, so different image versions can produce different results.
