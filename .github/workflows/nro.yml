@@ -69,7 +69,9 @@ jobs:
     needs: [build, recover]
     if: >-
       always() && !cancelled() &&
-      ((needs.build.result == 'success' && startsWith(github.ref, 'refs/tags/v')) ||
+      ((needs.build.result == 'success' &&
+        (startsWith(github.ref, 'refs/tags/v') ||
+         (github.event_name == 'push' && github.ref == 'refs/heads/main'))) ||
        needs.recover.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -91,8 +93,18 @@ jobs:
           TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
           sha256sum --check SHA256SUMS.txt
-          gh release create "$TAG" --verify-tag --title "PokeDaisy Switch 2 $TAG" \
+          target=(--verify-tag)
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
+            TAG="main-$GITHUB_RUN_NUMBER"
+            target=(--target "$GITHUB_SHA")
+            # Re-running a successful build must never replace its release.
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              echo "Release $TAG already exists."
+              exit 0
+            fi
+          fi
+          gh release create "$TAG" "${target[@]}" --title "PokeDaisy Switch 2 $TAG" \
             --notes "Download the NRO and save it as /switch/pokedaisy/pokedaisy.nro on your SD card.
 
           Based on PokeDaisy by Lidor Itzhari - https://pokedaisy.com" \
-            ./*.nro
+            ./pokedaisy.nro
