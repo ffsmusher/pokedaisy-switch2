@@ -113,12 +113,12 @@ void pd_ds_worker(int slot) {
 void pd_wide_wait(u64 ticks) { __atomic_fetch_add(&wideWaitTicks,ticks,__ATOMIC_RELAXED); }
 
 void pd_jit_report(unsigned n) {
-  fprintf(stderr,"R14: %llu JIT publications, %.3f ms/frame spent publishing, main CPU %d\n",
+  fprintf(stderr,"R15: %llu JIT publications, %.3f ms/frame spent publishing, main CPU %d\n",
     (unsigned long long)pubCount, (double)armTicksToNs(pubTicks)/1e6/n,(int)svcGetCurrentProcessorNumber());
   int cores[4];
   for(int i=0;i<4;i++) cores[i]=(int)__atomic_load_n(&dsCpu[i],__ATOMIC_ACQUIRE)-1;
   u64 wait=__atomic_exchange_n(&wideWaitTicks,0,__ATOMIC_RELAXED);
-  fprintf(stderr,"R14: 3D CPU %d, widescreen CPUs %d/%d/%d (-1 inactive, +100 fallback), waits %.3f ms/frame\n",
+  fprintf(stderr,"R15: 3D CPU %d, widescreen CPUs %d/%d/%d (-1 inactive, +100 fallback), waits %.3f ms/frame\n",
     cores[0],cores[1],cores[2],cores[3],(double)armTicksToNs(wait)/1e6/n);
   pubTicks=pubCount=0;
 }
@@ -130,7 +130,7 @@ void pd_switch_spread_cores(void) {
   if(R_SUCCEEDED(rc) && (allowed&2) && (allowed&4)) {
     rc=svcSetThreadCoreMask(CUR_THREAD_HANDLE,1,2);
   }
-  fprintf(stderr,"R14: CPU mask %llx, emulation CPU %d -> %d, rc=%x\n",
+  fprintf(stderr,"R15: CPU mask %llx, emulation CPU %d -> %d, rc=%x\n",
     (unsigned long long)allowed,before,(int)svcGetCurrentProcessorNumber(),(unsigned)rc);
 }
 

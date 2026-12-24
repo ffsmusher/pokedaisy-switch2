@@ -1607,7 +1607,7 @@ RETRO_API void retro_run(void)
     audio8+=Ms8(draw8-end8).count();
     compose8+=Ms8(finish8-draw8).count();
     if(++count8==300) {
-      fprintf(stderr,"R14: ms/frame input+overlay %.2f, emulation %.2f, audio %.2f, composition %.2f, wide %d, requested scale %d\n",
+      fprintf(stderr,"R15: ms/frame input+overlay %.2f, emulation %.2f, audio %.2f, composition %.2f, wide %d, requested scale %d\n",
         pre8/count8,emu8/count8,audio8/count8,compose8/count8,(int)wantWide,wantRes+1);
       count8=0; pre8=emu8=audio8=compose8=0;
     }

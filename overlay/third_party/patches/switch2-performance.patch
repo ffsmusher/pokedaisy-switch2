@@ -539,7 +539,7 @@
 +        }
 +        if (dual + serial + reused == 300)
 +        {
-+            fprintf(stderr, "R14: 3D helper CPU %d, parallel %u, serial %u, reused %u, lower wait %.3f ms/parallel frame\n",
++            fprintf(stderr, "R15: 3D helper CPU %d, parallel %u, serial %u, reused %u, lower wait %.3f ms/parallel frame\n",
 +                    available ? 0 : -1, dual, serial, reused,
 +                    dual ? armTicksToNs(joinTicks) / (1e6 * dual) : 0.0);
 +            dual = serial = reused = 0;
@@ -582,7 +582,7 @@
 +            }
 +            if (ReadyLines + PolledLines + SlowLines == 192 * 300)
 +            {
-+                fprintf(stderr, "R14: 3D lines/192 ready %.1f, polled %.1f, fallback %.1f; wait %.3f ms/frame (includes fallback %.3f)\n",
++                fprintf(stderr, "R15: 3D lines/192 ready %.1f, polled %.1f, fallback %.1f; wait %.3f ms/frame (includes fallback %.3f)\n",
 +                        ReadyLines / 300.0, PolledLines / 300.0, SlowLines / 300.0,
 +                        armTicksToNs(LineWaitTicks) / 3e8, armTicksToNs(SlowWaitTicks) / 3e8);
 +                ReadyLines = PolledLines = SlowLines = 0;
@@ -852,16 +852,16 @@
  
 +    if (++reportFrames==300) {
 +        const double scale=100.0 / (phase9+phase7+systemTicks+1);
-+        fprintf(stderr,"R14: %u sampled slices, ARM9+timers %.1f%% ARM7+timers %.1f%% system events %.1f%%\n",
++        fprintf(stderr,"R15: %u sampled slices, ARM9+timers %.1f%% ARM7+timers %.1f%% system events %.1f%%\n",
 +                sampled,phase9*scale,phase7*scale,systemTicks*scale);
 +        if (ProfileFrames)
 +        {
 +            const double ms = 1e-6 / ProfileFrames;
-+            fprintf(stderr, "R14: sampled event ms/frame HBlank %.3f, other LCD %.3f, SPU %.3f, other %.3f\n",
++            fprintf(stderr, "R15: sampled event ms/frame HBlank %.3f, other LCD %.3f, SPU %.3f, other %.3f\n",
 +                    armTicksToNs(EventTicks[0])*ms, armTicksToNs(EventTicks[1])*ms,
 +                    armTicksToNs(EventTicks[2])*ms, armTicksToNs(EventTicks[3])*ms);
 +            for (auto& ticks : EventTicks) ticks = 0;
-+            fprintf(stderr, "R14: display ms/frame A %.3f, B %.3f, sprites %.3f; included in A/B: GetLine %.3f, VRAM %.3f\n",
++            fprintf(stderr, "R15: display ms/frame A %.3f, B %.3f, sprites %.3f; included in A/B: GetLine %.3f, VRAM %.3f\n",
 +                    armTicksToNs(DisplayTicks[0])*ms, armTicksToNs(DisplayTicks[1])*ms,
 +                    armTicksToNs(DisplayTicks[2])*ms, armTicksToNs(DisplayTicks[3])*ms,
 +                    armTicksToNs(DisplayTicks[4])*ms);

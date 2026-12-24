@@ -2858,6 +2858,51 @@ static struct retro_system_av_info av;
 static SDL_Texture *frameTexture;
 static bool dsTextureValid;
 static unsigned dsReused,dsUploads;
+static SDL_Texture *dsSmall[2], *dsActive;
+static bool dsSmallFailed;
+static unsigned dsSmallUploads, dsSlowFrames, dsGaps;
+static uint64_t dsLastEnd, dsUploadTicks, dsMaxUpload;
+static double dsMaxWork, dsMaxGap;
+
+static void ds_reset_timing(void) {
+  dsLastEnd=dsUploadTicks=dsMaxUpload=0;
+  dsMaxWork=dsMaxGap=0;
+  dsSmallUploads=dsSlowFrames=dsGaps=0;
+}
+static void ds_free_small(void) {
+  for(int i=0;i<2;i++) {
+    if(dsSmall[i]) SDL_DestroyTexture(dsSmall[i]);
+    dsSmall[i]=NULL;
+  }
+  dsActive=NULL;
+  dsSmallFailed=dsTextureValid=false;
+}
+static SDL_Texture *ds_display_texture(void) {
+  return coreIsDs && dsActive ? dsActive : frameTexture;
+}
+// Never overwrite a texture still holding the previous frame. Retain the
+// original full-size texture for larger layouts and allocation/upload failures.
+static int ds_upload(const SDL_Rect *r,const void *pixels,int pitch,bool packed) {
+  if(packed && r->w<=512 && r->h<=384 && !dsSmallFailed) {
+    const int slot=dsActive && dsActive==dsSmall[0] ? 1 : 0;
+    if(!dsSmall[slot]) {
+      dsSmall[slot]=SDL_CreateTexture(renderer,SDL_PIXELFORMAT_RGB888,
+                                     SDL_TEXTUREACCESS_STREAMING,512,384);
+      if(dsSmall[slot]) {
+        SDL_SetTextureBlendMode(dsSmall[slot],SDL_BLENDMODE_NONE);
+        texture_nearest(dsSmall[slot]);
+      }
+    }
+    if(dsSmall[slot] && SDL_UpdateTexture(dsSmall[slot],r,pixels,pitch)==0) {
+      dsActive=dsSmall[slot];
+      ++dsSmallUploads;
+      return 0;
+    }
+    dsSmallFailed=true;
+  }
+  dsActive=NULL;
+  return SDL_UpdateTexture(frameTexture,r,pixels,pitch);
+}
 static int textureW, textureH, frameW, frameH;
 static int stateAsked;              // PD_ENV_HOST_STATE: 1 = save, 2 = load, done after the core's frame
 static char stateThere[PATH_MAX * 2];   // this game's state file
@@ -3157,7 +3202,7 @@ static void frame_texture(void) {
   // A hardware core's frame is read back as RGBA bytes, which SDL reads as ABGR8888; the software cores fill 0RGB1555 /
   // RGB565 / XRGB8888 words. Always a format without alpha: the DS cores leave the top byte 0, an opaque copy writes it
   // into the window as its alpha, and a TrimUI's screen showed that as black (the game only came through behind a menu).
-  dsTextureValid=false;
+  ds_free_small();
   frameTexture = SDL_CreateTexture(renderer,
                                    hwOn ? SDL_PIXELFORMAT_BGR888
                                    : pixelFormat == RETRO_PIXEL_FORMAT_XRGB8888 ? SDL_PIXELFORMAT_RGB888
@@ -3787,7 +3832,13 @@ static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch
     ++dsReused;
     return;
   }
-  int uploadResult=SDL_UpdateTexture(frameTexture, &r, data, (int)pitch);
+  const uint64_t uploadStart=coreIsDs ? SDL_GetPerformanceCounter() : 0;
+  int uploadResult=ds_upload(&r,data,(int)pitch,dsPacked);
+  if(coreIsDs) {
+    const uint64_t ticks=SDL_GetPerformanceCounter()-uploadStart;
+    dsUploadTicks+=ticks;
+    if(ticks>dsMaxUpload) dsMaxUpload=ticks;
+  }
   dsTextureValid=dsPacked && uploadResult==0;
   if(coreIsDs) ++dsUploads;
   // SHADERS draws from the picture at the window's pixels: keep this frame's (XRGB8888, the DS core's).
@@ -4427,7 +4478,7 @@ static void draw_screens(void) {
       SDL_RenderCopy(renderer, blurTexture, NULL, &frameRect);
   }
   // A 3D picture at any scale: smooth, not the pixel games' nearest.
-  texture_scale(frameTexture, 1);
+  texture_scale(ds_display_texture(), 1);
   for (int i = 0; i < screensMsg.count && i < PD_SCREENS_MAX; i++) {
     if (screensMsg.at[i].dim > 0) {
       SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
@@ -4450,7 +4501,7 @@ static void draw_screens(void) {
     }
     const SDL_Rect src = {(int)(screensMsg.at[i].sx * frameW + 0.5f), (int)(screensMsg.at[i].sy * frameH + 0.5f),
                           (int)(screensMsg.at[i].sw * frameW + 0.5f), (int)(screensMsg.at[i].sh * frameH + 0.5f)};
-    SDL_RenderCopyF(renderer, frameTexture, &src, &dst);
+    SDL_RenderCopyF(renderer, ds_display_texture(), &src, &dst);
   }
   if (screensMsg.dim > 0) {
     SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
@@ -4519,7 +4570,7 @@ static void present_game(const struct pd_menu *menu) {
   else if (!filteredFrame && frameTexture && frameW > 0) {
     SDL_Rect src = {0, 0, frameW, frameH};
     SDL_FRect dst = {(float)frameRect.x, (float)frameRect.y, (float)frameRect.w, (float)frameRect.h};
-    SDL_RenderCopyF(renderer, frameTexture, &src, &dst);
+    SDL_RenderCopyF(renderer, ds_display_texture(), &src, &dst);
   }
   hudRoom = frameRect;
   if (hudRoom.y < statusH) {
@@ -5275,6 +5326,18 @@ static void perf_frame(uint64_t start, double hz) {
   n++;
   frames += ffSpeedNow;
   sum += work;
+  if(coreIsDs) {
+    // Screen-paced frames include the intentional vsync wait in work.
+    const double active=work-presentMs;
+    if(active>dsMaxWork) dsMaxWork=active;
+    if(active>1000.0/60.0) ++dsSlowFrames;
+    if(dsLastEnd) {
+      const double gap=1000.0*(end-dsLastEnd)/f;
+      if(gap>25.0) ++dsGaps;
+      if(gap>dsMaxGap) dsMaxGap=gap;
+    }
+    dsLastEnd=end;
+  }
   presents += presentMs;
   emus += emuMs;
   presentMs = emuMs = 0;
@@ -5291,7 +5354,12 @@ static void perf_frame(uint64_t start, double hz) {
     if(coreIsDs) {
       extern void pd_jit_report(unsigned);
       pd_jit_report(n);
-      fprintf(stderr,"R14: %u texture uploads, %u identical frames reused\n",dsUploads,dsReused);
+      fprintf(stderr,"R15: %u texture uploads, %u identical frames reused\n",dsUploads,dsReused);
+      fprintf(stderr,"R15: compact uploads %u, upload avg %.3f max %.3f ms, work excluding present >16.67 ms %u max %.2f ms, frame gaps >25 ms %u max %.2f ms\n",
+              dsSmallUploads,dsUploads ? 1000.0*dsUploadTicks/f/dsUploads : 0.0,
+              1000.0*dsMaxUpload/f,dsSlowFrames,dsMaxWork,dsGaps,dsMaxGap);
+      ds_reset_timing();
+      dsLastEnd=end;
       dsUploads=dsReused=0;
     }
     if (rewindWindowMs > 0) {
@@ -6114,7 +6182,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
   }
   // DS uses L2 for the Companion and R2 for screen switching. Keep the host's DS bindings separate.
   const bool dsGame = strstr(coreName, "_ds_") != NULL;
-  dsTextureValid=false; dsReused=dsUploads=0;
+  dsActive=NULL; dsTextureValid=false; dsReused=dsUploads=0; ds_reset_timing();
   coreIsDs = dsGame;
   if(dsGame) pd_switch_spread_cores();
   web_set_game(dsGame);
@@ -8245,6 +8313,7 @@ static void sec_textures_free(void) {
   secCoverSerial = 0;
 }
 static void game_textures_free(void) {
+  ds_free_small();
   if (frameTexture) {
     SDL_DestroyTexture(frameTexture);
     frameTexture = NULL;
