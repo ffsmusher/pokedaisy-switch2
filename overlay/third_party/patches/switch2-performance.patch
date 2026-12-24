@@ -12,17 +12,123 @@
      u64 SysTimestamp;
      u8 WRAMCnt;
      u8 PostFlag9;
+@@ -559,6 +564,8 @@
+     // __emutls_get_address + pthread_getspecific on every read, and the JIT's slow memory paths read this all the time
+     // (~8% of the emulation thread on the Thor). There is only ever one NDS in the app.
+     static NDS* Current;
++    bool SampleDisplay() const { return ProfileEvents; }
++    u64 DisplayTicks[5] {};
+ protected:
+     explicit NDS(NDSArgs&& args, int type, void* userdata) noexcept;
+     virtual u32 GetSavestateConfig();
+--- a/src/GPU.cpp
++++ b/src/GPU.cpp
+@@ -19,6 +19,7 @@
+ #include <string.h>
+ #include "NDS.h"
+ #include "GPU.h"
++#include <switch/arm/counter.h>
+ 
+ #include "ARMJIT.h"
+ 
+@@ -888,15 +889,26 @@
+         bool draw = !(SkipDraw && SkippingFrame) || (GPU2D_A.CaptureCnt & (1u << 31));
+         if (line < 192 && draw)
+         {
++            const bool sample = NDS.SampleDisplay();
++            const u64 start = sample ? armGetSystemTick() : 0;
+             GPU2D_Renderer->DrawScanline(line, &GPU2D_A);
++            const u64 mid = sample ? armGetSystemTick() : 0;
+             GPU2D_Renderer->DrawScanline(line, &GPU2D_B);
++            if (sample)
++            {
++                NDS.DisplayTicks[0] += mid - start;
++                NDS.DisplayTicks[1] += armGetSystemTick() - mid;
++            }
+         }
+ 
+         // sprites are pre-rendered one scanline in advance
+         if (line < 191 && draw)
+         {
++            const bool sample = NDS.SampleDisplay();
++            const u64 start = sample ? armGetSystemTick() : 0;
+             GPU2D_Renderer->DrawSprites(line+1, &GPU2D_A);
+             GPU2D_Renderer->DrawSprites(line+1, &GPU2D_B);
++            if (sample) NDS.DisplayTicks[2] += armGetSystemTick() - start;
+         }
+ 
+         NDS.CheckDMAs(0, 0x02);
 --- a/src/GPU2D_Soft.cpp
 +++ b/src/GPU2D_Soft.cpp
-@@ -17,6 +17,7 @@
+@@ -17,6 +17,9 @@
  */
  
  #include "GPU2D_Soft.h"
 +#include <arm_neon.h>
++#include "NDS.h"
++#include <switch/arm/counter.h>
  #include "GPU.h"
  #include "GPU3D.h"
  
-@@ -741,12 +742,12 @@
+@@ -109,6 +112,8 @@
+     int stride = GPU.GPU3D.IsRendererAccelerated() ? (256*3 + 1) : 256;
+     u32* dst = &Framebuffer[CurUnit->Num][stride * line];
+ 
++    const bool sample = GPU.NDS.SampleDisplay();
++    const u64 start = sample ? armGetSystemTick() : 0;
+     int n3dline = line;
+     line = GPU.VCount;
+ 
+@@ -131,6 +136,7 @@
+         GPU.MakeVRAMFlat_BOBJExtPalCoherent(objExtPalDirty);
+     }
+ 
++    if (sample) GPU.NDS.DisplayTicks[4] += armGetSystemTick() - start;
+     bool forceblank = false;
+ 
+     // scanlines that end up outside of the GPU drawing range
+@@ -147,7 +153,11 @@
+     if (CurUnit->Num == 0)
+     {
+         if (!GPU.GPU3D.IsRendererAccelerated())
++        {
++            const u64 before = sample ? armGetSystemTick() : 0;
+             _3DLine = GPU.GPU3D.GetLine(n3dline);
++            if (sample) GPU.NDS.DisplayTicks[3] += armGetSystemTick() - before;
++        }
+         else if (CurUnit->CaptureLatch && (((CurUnit->CaptureCnt >> 29) & 0x3) != 1))
+         {
+             _3DLine = GPU.GPU3D.GetLine(n3dline);
+@@ -292,16 +302,18 @@
+     // convert to 32-bit BGRA
+     // note: 32-bit RGBA would be more straightforward, but
+     // BGRA seems to be more compatible (Direct2D soft, cairo...)
+-    for (int i = 0; i < 256; i+=2)
+-    {
+-        u64 c = *(u64*)&dst[i];
+-
+-        u64 r = (c << 18) & 0xFC000000FC0000;
+-        u64 g = (c << 2) & 0xFC000000FC00;
+-        u64 b = (c >> 14) & 0xFC000000FC;
+-        c = r | g | b;
+-
+-        *(u64*)&dst[i] = c | ((c & 0x00C0C0C000C0C0C0) >> 6) | 0xFF000000FF000000;
++    // Expand six-bit channels and swap red/blue eight pixels at a time.
++    auto expand = [](uint8x8_t v) {
++        const auto high = vshl_n_u8(v, 2);
++        return vorr_u8(high, vshr_n_u8(high, 6));
++    };
++    for (int i = 0; i < 256; i += 8)
++    {
++        auto* bytes = reinterpret_cast<u8*>(dst+i);
++        const auto c = vld4_u8(bytes);
++        const uint8x8x4_t result = {{expand(c.val[2]), expand(c.val[1]),
++                                     expand(c.val[0]), vdup_n_u8(255)}};
++        vst4_u8(bytes, result);
+     }
+ }
+ 
+@@ -741,12 +753,12 @@
  
      if (!GPU.GPU3D.IsRendererAccelerated())
      {
@@ -40,7 +146,97 @@
          }
      }
      else
-@@ -1531,45 +1532,26 @@
+@@ -898,15 +910,20 @@
+     }
+     else
+     {
+-        for (i = 0; i < 256; i++)
++        for (i = 0; i < 256; i += 8)
+         {
+-            u32 c = _3DLine[i];
+-
+-            if ((c >> 24) == 0) continue;
+-            if (!(WindowMask[i] & 0x01)) continue;
+-
+-            BGOBJLine[i+256] = BGOBJLine[i];
+-            BGOBJLine[i] = c | 0x40000000;
++            const auto win = vmovl_u8(vand_u8(vld1_u8(WindowMask+i), vdup_n_u8(1)));
++            auto overlay = [&](int x, uint16x4_t enabled) {
++                const auto c = vld1q_u32(_3DLine+x);
++                const auto mask = vandq_u32(vcgeq_u32(c, vdupq_n_u32(1u << 24)),
++                                             vceqq_u32(vmovl_u16(enabled), vdupq_n_u32(1)));
++                const auto top = vld1q_u32(BGOBJLine+x);
++                const auto below = vld1q_u32(BGOBJLine+x+256);
++                vst1q_u32(BGOBJLine+x+256, vbslq_u32(mask, top, below));
++                vst1q_u32(BGOBJLine+x, vbslq_u32(mask, vorrq_u32(c, vdupq_n_u32(0x40000000)), top));
++            };
++            overlay(i, vget_low_u16(win));
++            overlay(i+4, vget_high_u16(win));
+         }
+     }
+ }
+@@ -965,6 +982,60 @@
+     else
+         tilemapaddr += ((yoff & 0xF8) << 3);
+ 
++    // A non-mosaic span stays within one aligned tile row. Load once, skip
++    // transparent rows and clip the first and last tiles at the screen edges.
++    if constexpr (!mosaic)
++    {
++        const u32 layer = 1u << bgnum;
++        auto drawRow = [&](auto depth) {
++            constexpr int bits = decltype(depth)::value;
++            constexpr int bytes = bits;
++            for (unsigned i = 0; i < 256;)
++            {
++                const unsigned first = xoff & 7;
++                const unsigned count = std::min(8u-first, 256u-i);
++                const u32 map = tilemapaddr + ((xoff & 0xF8) >> 2) + ((xoff & widexmask) << 3);
++                u16 tile;
++                __builtin_memcpy(&tile, bgvram + (map & bgvrammask), 2);
++                const unsigned row = (yoff & 7) ^ ((tile & 0x800) ? 7 : 0);
++                const u32 addr = tilesetaddr + ((tile & 1023)*8 + row)*bytes;
++                u64 packed = 0;
++                __builtin_memcpy(&packed, bgvram + (addr & bgvrammask), bytes);
++                if (packed)
++                {
++                    const u16* colors = pal;
++                    if constexpr (bits == 4) colors += (tile >> 12)*16;
++                    else if (extpal) colors = CurUnit->GetBGExtPal(extpalslot, tile >> 12);
++                    if (tile & 0x400)
++                    {
++                        if constexpr (bits == 8) packed = __builtin_bswap64(packed);
++                        else
++                        {
++                            const u32 rev = __builtin_bswap32((u32)packed);
++                            packed = ((rev & 0x0F0F0F0F) << 4) | ((rev & 0xF0F0F0F0) >> 4);
++                        }
++                    }
++                    packed >>= first*bits;
++                    auto put = [&](unsigned j) {
++                        const unsigned index = (packed >> (j*bits)) & ((1u << bits)-1);
++                        if (index && (WindowMask[i+j] & layer))
++                            drawPixel(&BGOBJLine[i+j], colors[index], layer << 24);
++                    };
++                    if (count == 8)
++                    {
++                        for (unsigned j = 0; j < 8; ++j) put(j);
++                    }
++                    else for (unsigned j = 0; j < count; ++j) put(j);
++                }
++                xoff += count;
++                i += count;
++            }
++        };
++        if (bgcnt & 0x80) drawRow(std::integral_constant<int,8>{});
++        else drawRow(std::integral_constant<int,4>{});
++        return;
++    }
++
+     u16 curtile;
+     u16* curpal;
+     u32 pixelsaddr;
+@@ -1531,45 +1602,26 @@
      u32* objLine = OBJLine[CurUnit->Num];
      u16* pal = (u16*)&GPU.Palette[CurUnit->Num ? 0x600 : 0x200];
  
@@ -333,21 +529,26 @@
  
                  if (CPUStop & CPUStop_Sleep)
                  {
-@@ -1067,6 +1081,21 @@
+@@ -1067,6 +1081,26 @@
          break;
      }
  
 +    if (++reportFrames==300) {
 +        const double scale=100.0 / (phase9+phase7+systemTicks+1);
-+        fprintf(stderr,"R11: %u sampled slices, ARM9+timers %.1f%% ARM7+timers %.1f%% system events %.1f%%\n",
++        fprintf(stderr,"R12: %u sampled slices, ARM9+timers %.1f%% ARM7+timers %.1f%% system events %.1f%%\n",
 +                sampled,phase9*scale,phase7*scale,systemTicks*scale);
 +        if (ProfileFrames)
 +        {
 +            const double ms = 1e-6 / ProfileFrames;
-+            fprintf(stderr, "R11: sampled event ms/frame HBlank %.3f, other LCD %.3f, SPU %.3f, other %.3f\n",
++            fprintf(stderr, "R12: sampled event ms/frame HBlank %.3f, other LCD %.3f, SPU %.3f, other %.3f\n",
 +                    armTicksToNs(EventTicks[0])*ms, armTicksToNs(EventTicks[1])*ms,
 +                    armTicksToNs(EventTicks[2])*ms, armTicksToNs(EventTicks[3])*ms);
 +            for (auto& ticks : EventTicks) ticks = 0;
++            fprintf(stderr, "R12: display ms/frame A %.3f, B %.3f, sprites %.3f; included in A/B: GetLine %.3f, VRAM %.3f\n",
++                    armTicksToNs(DisplayTicks[0])*ms, armTicksToNs(DisplayTicks[1])*ms,
++                    armTicksToNs(DisplayTicks[2])*ms, armTicksToNs(DisplayTicks[3])*ms,
++                    armTicksToNs(DisplayTicks[4])*ms);
++            for (auto& ticks : DisplayTicks) ticks = 0;
 +            ProfileFrames = 0;
 +        }
 +        phase9=phase7=systemTicks=0; sampled=reportFrames=0;
@@ -355,7 +556,7 @@
      // Signal to the SPU that it should read out the buffered audio from blip-buf to a buffer for the frontend to consume
      SPU.EndFrame();
  
-@@ -1159,6 +1188,7 @@
+@@ -1159,6 +1193,7 @@
      evt.FuncID = funcid;
      evt.Param = param;
  
@@ -363,7 +564,7 @@
      SchedListMask |= (1<<id);
  
      Reschedule(evt.Timestamp);
-@@ -1166,6 +1196,7 @@
+@@ -1166,6 +1201,7 @@
  
  void NDS::CancelEvent(u32 id)
  {

@@ -50,6 +50,14 @@ function(pk_melonds_reapply_all)
     message(STATUS "melonDS: an older patch was in place; its files put back and every patch applied again")
 endfunction()
 
+# The final patch edits lines added by the base patch. On the second DS
+# configuration those base hunks no longer reverse independently.
+execute_process(COMMAND git apply --reverse --check "${CMAKE_CURRENT_LIST_DIR}/switch2-performance.patch"
+    WORKING_DIRECTORY "${MELONDS_DIR}" RESULT_VARIABLE PK_PERF_APPLIED OUTPUT_QUIET ERROR_QUIET)
+if(PK_PERF_APPLIED EQUAL 0)
+    return()
+endif()
+
 foreach(PK_MELONDS_PATCH IN LISTS PK_MELONDS_PATCHES)
     get_filename_component(PK_PATCH_NAME "${PK_MELONDS_PATCH}" NAME)
     execute_process(COMMAND git apply --reverse --check "${PK_MELONDS_PATCH}"
