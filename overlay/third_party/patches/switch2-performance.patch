@@ -304,18 +304,67 @@
      }
 --- a/src/GPU3D_Soft.cpp
 +++ b/src/GPU3D_Soft.cpp
-@@ -19,6 +19,7 @@
+@@ -19,6 +19,9 @@
  #include "GPU3D_Soft.h"
  
  #include <algorithm>
++#include <memory>
++extern "C" int pd_ds_lower_worker(void);
 +#include <switch/arm/counter.h>
  #include <stdio.h>
  #include <string.h>
  #include "NDS.h"
-@@ -1782,6 +1783,41 @@
+@@ -730,13 +733,15 @@
+     u32 polyalpha = (polygon->Attr >> 16) & 0x1F;
+     bool wireframe = (polyalpha == 0);
+ 
+-    bool (*fnDepthTest)(s32 dstz, s32 z, u32 dstattr);
+-    if (polygon->Attr & (1<<14))
+-        fnDepthTest = polygon->WBuffer ? DepthTest_Equal_W : DepthTest_Equal_Z;
+-    else if (polygon->FacingView)
+-        fnDepthTest = DepthTest_LessThan_FrontFacing;
+-    else
+-        fnDepthTest = DepthTest_LessThan;
++    // Resolve the mode once for this span, without a function pointer per pixel.
++    const bool equalDepth = polygon->Attr & (1 << 14);
++    const bool front = polygon->FacingView;
++    const bool useW = polygon->WBuffer;
++    const auto fnDepthTest = [=](s32 dstz, s32 z, u32 attr) {
++        if (equalDepth)
++            return useW ? DepthTest_Equal_W(dstz, z, attr) : DepthTest_Equal_Z(dstz, z, attr);
++        return front ? DepthTest_LessThan_FrontFacing(dstz, z, attr) : DepthTest_LessThan(dstz, z, attr);
++    };
+ 
+     if (!PrevIsShadowMask)
+         memset(&StencilBuffer[256 * (y&0x1)], 0, 256);
+@@ -959,13 +964,15 @@
+     u32 polyalpha = (polygon->Attr >> 16) & 0x1F;
+     bool wireframe = (polyalpha == 0);
+ 
+-    bool (*fnDepthTest)(s32 dstz, s32 z, u32 dstattr);
+-    if (polygon->Attr & (1<<14))
+-        fnDepthTest = polygon->WBuffer ? DepthTest_Equal_W : DepthTest_Equal_Z;
+-    else if (polygon->FacingView)
+-        fnDepthTest = DepthTest_LessThan_FrontFacing;
+-    else
+-        fnDepthTest = DepthTest_LessThan;
++    // Resolve the mode once for this span, without a function pointer per pixel.
++    const bool equalDepth = polygon->Attr & (1 << 14);
++    const bool front = polygon->FacingView;
++    const bool useW = polygon->WBuffer;
++    const auto fnDepthTest = [=](s32 dstz, s32 z, u32 attr) {
++        if (equalDepth)
++            return useW ? DepthTest_Equal_W(dstz, z, attr) : DepthTest_Equal_Z(dstz, z, attr);
++        return front ? DepthTest_LessThan_FrontFacing(dstz, z, attr) : DepthTest_LessThan(dstz, z, attr);
++    };
+ 
+     PrevIsShadowMask = false;
+ 
+@@ -1782,7 +1789,43 @@
      }
  }
  
+-void SoftRenderer::RenderPolygons(const GPU& gpu, bool threaded, Polygon** polygons, int npolys)
 +void SoftRenderer::IndexRows(int count)
 +{
 +    memset(RowChanges, 0, sizeof(RowChanges));
@@ -351,26 +400,154 @@
 +    }
 +}
 +
- void SoftRenderer::RenderPolygons(const GPU& gpu, bool threaded, Polygon** polygons, int npolys)
++void SoftRenderer::RenderPolygons(const GPU& gpu, bool threaded, Polygon** polygons, int npolys,
++                                  int first, int end)
  {
      int j = 0;
-@@ -1791,11 +1827,13 @@
+     for (int i = 0; i < npolys; i++)
+@@ -1791,23 +1834,29 @@
          SetupPolygon(&PolygonList[j++], polygons[i]);
      }
  
 -    RenderScanline(gpu, 0, j);
+-
+-    for (s32 y = 1; y < 192; y++)
 +    IndexRows(j);
 +    const int words = (j + 63) / 64;
-+    DrawIndexedRow(gpu, 0, words);
- 
-     for (s32 y = 1; y < 192; y++)
++    // Each band draws its neighbour's boundary row for the edge marking pass.
++    const int start = std::max(0, first - 1);
++    for (int y = 0; y < start; ++y)
      {
 -        RenderScanline(gpu, y, j);
+-        ScanlineFinalPass(gpu.GPU3D, y-1);
+-
+-        if (threaded)
+-            // Notify the main thread that we're done with a scanline.
+-            Platform::Semaphore_Post(Sema_ScanlineCount);
++        SkipScanline(y, j);
++        for (int w = 0; w < words; ++w) ActivePolys[w] ^= RowChanges[y][w];
++    }
++    for (int y = start; y < std::min(192, end + 1); ++y)
++    {
 +        DrawIndexedRow(gpu, y, words);
-         ScanlineFinalPass(gpu.GPU3D, y-1);
++        if (y > first)
++        {
++            ScanlineFinalPass(gpu.GPU3D, y-1);
++            if (threaded) Platform::Semaphore_Post(Sema_ScanlineCount);
++        }
++    }
++    if (end == 192)
++    {
++        ScanlineFinalPass(gpu.GPU3D, 191);
++        if (threaded) Platform::Semaphore_Post(Sema_ScanlineCount);
+     }
+-
+-    ScanlineFinalPass(gpu.GPU3D, 191);
+-
+-    if (threaded)
+-        // If this renderer is threaded, notify the main thread that we're done with the frame.
+-        Platform::Semaphore_Post(Sema_ScanlineCount);
+ }
  
-         if (threaded)
-@@ -1905,10 +1943,40 @@
+ void SoftRenderer::VCount144(GPU& gpu)
+@@ -1869,11 +1918,52 @@
+ 
+ void SoftRenderer::RenderThreadFunc(GPU& gpu)
+ {
++    constexpr int split = 104;
++    std::unique_ptr<SoftRenderer> lower;
++    std::thread worker;
++    bool available = false;
++    std::atomic_bool stop{false};
++    unsigned dual = 0, serial = 0, reused = 0;
++    u64 joinTicks = 0;
++    try
++    {
++        lower = std::make_unique<SoftRenderer>();
++        lower->RowMin = split - 1;
++        lower->PrevIsShadowMask = false;
++        worker = std::thread([&] {
++            available = pd_ds_lower_worker() != 0;
++            Platform::Semaphore_Post(lower->Sema_RenderDone);
++            if (!available) return;
++            for (;;)
++            {
++                Platform::Semaphore_Wait(lower->Sema_RenderStart);
++                if (stop.load()) return;
++                lower->ClearBuffers(gpu);
++                lower->RenderPolygons(gpu, false, &gpu.GPU3D.RenderPolygonRAM[0],
++                                      gpu.GPU3D.RenderNumPolygons, split, 192);
++                Platform::Semaphore_Post(lower->Sema_RenderDone);
++            }
++        });
++        Platform::Semaphore_Wait(lower->Sema_RenderDone);
++    }
++    catch (const std::exception&)
++    {
++        available = false;
++    }
+     for (;;)
+     {
+         // Wait for a notice from the main thread to start rendering (or to stop entirely).
+         Platform::Semaphore_Wait(Sema_RenderStart);
+-        if (!RenderThreadRunning) return;
++        if (!RenderThreadRunning)
++        {
++            if (worker.joinable())
++            {
++                stop.store(true);
++                Platform::Semaphore_Post(lower->Sema_RenderStart);
++                worker.join();
++            }
++            return;
++        }
+ 
+         // Protect the GPU state from the main thread.
+         // Some melonDS frontends (though not ours)
+@@ -1884,12 +1974,41 @@
+         RenderThreadRendering = true;
+         if (FrameIdentical)
+         { // If no rendering is needed, just say we're done.
++            ++reused;
+             Platform::Semaphore_Post(Sema_ScanlineCount, 192);
+         }
+         else
+         {
++            auto** list = &gpu.GPU3D.RenderPolygonRAM[0];
++            const int count = gpu.GPU3D.RenderNumPolygons;
++            // Shadow stencil state can carry across scanlines. Keep those frames serial.
++            bool parallel = available && count >= 32;
++            for (int i = 0; parallel && i < count; ++i)
++                if (list[i]->IsShadow || list[i]->IsShadowMask) parallel = false;
++            if (parallel) Platform::Semaphore_Post(lower->Sema_RenderStart);
+             ClearBuffers(gpu);
+-            RenderPolygons(gpu, true, &gpu.GPU3D.RenderPolygonRAM[0], gpu.GPU3D.RenderNumPolygons);
++            RenderPolygons(gpu, true, list, count, 0, parallel ? split : 192);
++            if (parallel)
++            {
++                const u64 before = armGetSystemTick();
++                Platform::Semaphore_Wait(lower->Sema_RenderDone);
++                joinTicks += armGetSystemTick() - before;
++                // Publish only after the complete lower band is in the primary buffer.
++                constexpr int offset = (split + 1) * ScanlineWidth;
++                memcpy(ColorBuffer + offset, lower->ColorBuffer + offset,
++                       (192 - split) * ScanlineWidth * sizeof(u32));
++                Platform::Semaphore_Post(Sema_ScanlineCount, 192 - split);
++                ++dual;
++            }
++            else ++serial;
++        }
++        if (dual + serial + reused == 300)
++        {
++            fprintf(stderr, "R14: 3D helper CPU %d, parallel %u, serial %u, reused %u, lower wait %.3f ms/parallel frame\n",
++                    available ? 0 : -1, dual, serial, reused,
++                    dual ? armTicksToNs(joinTicks) / (1e6 * dual) : 0.0);
++            dual = serial = reused = 0;
++            joinTicks = 0;
+         }
+ 
+         // Tell the main thread that we're done rendering
+@@ -1905,10 +2024,40 @@
      if (!SkippedFrame && RenderThreadRunning.load(std::memory_order_relaxed))
      {
          if (line < 192)
@@ -405,7 +582,7 @@
 +            }
 +            if (ReadyLines + PolledLines + SlowLines == 192 * 300)
 +            {
-+                fprintf(stderr, "R13: 3D lines/192 ready %.1f, polled %.1f, fallback %.1f; wait %.3f ms/frame (includes fallback %.3f)\n",
++                fprintf(stderr, "R14: 3D lines/192 ready %.1f, polled %.1f, fallback %.1f; wait %.3f ms/frame (includes fallback %.3f)\n",
 +                        ReadyLines / 300.0, PolledLines / 300.0, SlowLines / 300.0,
 +                        armTicksToNs(LineWaitTicks) / 3e8, armTicksToNs(SlowWaitTicks) / 3e8);
 +                ReadyLines = PolledLines = SlowLines = 0;
@@ -433,6 +610,15 @@
      void TextureLookup(const GPU& gpu, u32 texparam, u32 texpal, s16 s, s16 t, u16* color, u8* alpha) const;
      u32 RenderPixel(const GPU& gpu, const Polygon* polygon, u8 vr, u8 vg, u8 vb, s16 s, s16 t) const;
      void PlotTranslucentPixel(const GPU3D& gpu3d, u32 pixeladdr, u32 color, u32 z, u32 polyattr, u32 shadow);
+@@ -458,7 +467,7 @@
+     u32 CalculateFogDensity(const GPU3D& gpu3d, u32 pixeladdr) const;
+     void ScanlineFinalPass(const GPU3D& gpu3d, s32 y);
+     void ClearBuffers(const GPU& gpu);
+-    void RenderPolygons(const GPU& gpu, bool threaded, Polygon** polygons, int npolys);
++    void RenderPolygons(const GPU& gpu, bool threaded, Polygon** polygons, int npolys, int first = 0, int end = 192);
+ 
+     void RenderThreadFunc(GPU& gpu);
+ 
 --- a/src/ARMJIT.h
 +++ b/src/ARMJIT.h
 @@ -62,7 +62,13 @@
@@ -666,16 +852,16 @@
  
 +    if (++reportFrames==300) {
 +        const double scale=100.0 / (phase9+phase7+systemTicks+1);
-+        fprintf(stderr,"R13: %u sampled slices, ARM9+timers %.1f%% ARM7+timers %.1f%% system events %.1f%%\n",
++        fprintf(stderr,"R14: %u sampled slices, ARM9+timers %.1f%% ARM7+timers %.1f%% system events %.1f%%\n",
 +                sampled,phase9*scale,phase7*scale,systemTicks*scale);
 +        if (ProfileFrames)
 +        {
 +            const double ms = 1e-6 / ProfileFrames;
-+            fprintf(stderr, "R13: sampled event ms/frame HBlank %.3f, other LCD %.3f, SPU %.3f, other %.3f\n",
++            fprintf(stderr, "R14: sampled event ms/frame HBlank %.3f, other LCD %.3f, SPU %.3f, other %.3f\n",
 +                    armTicksToNs(EventTicks[0])*ms, armTicksToNs(EventTicks[1])*ms,
 +                    armTicksToNs(EventTicks[2])*ms, armTicksToNs(EventTicks[3])*ms);
 +            for (auto& ticks : EventTicks) ticks = 0;
-+            fprintf(stderr, "R13: display ms/frame A %.3f, B %.3f, sprites %.3f; included in A/B: GetLine %.3f, VRAM %.3f\n",
++            fprintf(stderr, "R14: display ms/frame A %.3f, B %.3f, sprites %.3f; included in A/B: GetLine %.3f, VRAM %.3f\n",
 +                    armTicksToNs(DisplayTicks[0])*ms, armTicksToNs(DisplayTicks[1])*ms,
 +                    armTicksToNs(DisplayTicks[2])*ms, armTicksToNs(DisplayTicks[3])*ms,
 +                    armTicksToNs(DisplayTicks[4])*ms);
