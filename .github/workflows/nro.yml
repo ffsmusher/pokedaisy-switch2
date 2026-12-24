@@ -2,11 +2,11 @@ name: Build and release Switch 2 NRO
 on:
   push:
     branches: [main]
-    tags: ['v*']
+    tags: ['*.*.*-switch2.*']
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Optional existing v-tag to publish from a matching successful main build'
+        description: 'Optional existing Switch 2 tag to publish from a matching successful main build'
         type: string
         required: false
 
@@ -17,11 +17,23 @@ jobs:
   build:
     if: ${{ !inputs.release_tag }}
     runs-on: ubuntu-24.04
+    outputs:
+      release_tag: ${{ steps.version.outputs.tag }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Read pinned PokeDaisy version
+        id: version
+        run: |
+          source_url=$(jq -er '.source[0]' sources.json)
+          [[ "$source_url" =~ /pokedaisy-([0-9]+[.][0-9]+[.][0-9]+)-source[.]tar[.]gz$ ]] || exit 1
+          version="${BASH_REMATCH[1]}"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" == "$version-switch2."* ]] || exit 1
+          fi
+          echo "tag=$version-switch2.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
       - name: Build ounce-devkit
         run: |
           for attempt in 1 2 3; do
@@ -58,7 +70,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.release_tag }}
         run: |
-          [[ "$TAG" =~ ^v[0-9][A-Za-z0-9._-]*$ ]] || exit 1
+          [[ "$TAG" =~ ^[0-9]+[.][0-9]+[.][0-9]+-switch2[.][0-9]+$ ]] || exit 1
           sha=$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)
           [[ "$sha" =~ ^[a-f0-9]{40}$ ]] || exit 1
           id=$(gh api "repos/$GH_REPO/actions/workflows/nro.yml/runs?branch=main&event=push&status=success&head_sha=$sha" --jq '.workflow_runs[0].id')
@@ -70,7 +82,7 @@ jobs:
     if: >-
       always() && !cancelled() &&
       ((needs.build.result == 'success' &&
-        (startsWith(github.ref, 'refs/tags/v') ||
+        (startsWith(github.ref, 'refs/tags/') ||
          (github.event_name == 'push' && github.ref == 'refs/heads/main'))) ||
        needs.recover.result == 'success')
     runs-on: ubuntu-24.04
@@ -91,11 +103,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.release_tag || github.ref_name }}
+          AUTO_TAG: ${{ needs.build.outputs.release_tag }}
         run: |
           sha256sum --check SHA256SUMS.txt
           target=(--verify-tag)
           if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
-            TAG="main-$GITHUB_RUN_NUMBER"
+            TAG="$AUTO_TAG"
             target=(--target "$GITHUB_SHA")
             # Re-running a successful build must never replace its release.
             if gh release view "$TAG" >/dev/null 2>&1; then
@@ -103,6 +116,7 @@ jobs:
               exit 0
             fi
           fi
+          [[ "$TAG" =~ ^[0-9]+[.][0-9]+[.][0-9]+-switch2[.][0-9]+$ ]] || exit 1
           gh release create "$TAG" "${target[@]}" --title "PokeDaisy Switch 2 $TAG" \
             --notes "Download the NRO and save it as /switch/pokedaisy/pokedaisy.nro on your SD card.
 
