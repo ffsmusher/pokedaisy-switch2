@@ -2,7 +2,7 @@ name: Build and release Switch 2 NRO
 on:
   push:
     branches: [main]
-    tags: ['*.*.*-switch2.*']
+    tags: ['*.*.*-nx2-*']
   workflow_dispatch:
     inputs:
       release_tag:
@@ -31,9 +31,9 @@ jobs:
           [[ "$source_url" =~ /pokedaisy-([0-9]+[.][0-9]+[.][0-9]+)-source[.]tar[.]gz$ ]] || exit 1
           version="${BASH_REMATCH[1]}"
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            [[ "$GITHUB_REF_NAME" == "$version-switch2."* ]] || exit 1
+            [[ "$GITHUB_REF_NAME" == "$version-nx2-"* ]] || exit 1
           fi
-          echo "tag=$version-switch2.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "tag=$version-nx2-$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
       - name: Build ounce-devkit
         run: |
           for attempt in 1 2 3; do
@@ -70,7 +70,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.release_tag }}
         run: |
-          [[ "$TAG" =~ ^[0-9]+[.][0-9]+[.][0-9]+-switch2[.][0-9]+$ ]] || exit 1
+          [[ "$TAG" =~ ^[0-9]+[.][0-9]+[.][0-9]+-nx2-[0-9]+$ ]] || exit 1
           sha=$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)
           [[ "$sha" =~ ^[a-f0-9]{40}$ ]] || exit 1
           id=$(gh api "repos/$GH_REPO/actions/workflows/nro.yml/runs?branch=main&event=push&status=success&head_sha=$sha" --jq '.workflow_runs[0].id')
@@ -116,7 +116,7 @@ jobs:
               exit 0
             fi
           fi
-          [[ "$TAG" =~ ^[0-9]+[.][0-9]+[.][0-9]+-switch2[.][0-9]+$ ]] || exit 1
+          [[ "$TAG" =~ ^[0-9]+[.][0-9]+[.][0-9]+-nx2-[0-9]+$ ]] || exit 1
           gh release create "$TAG" "${target[@]}" --title "PokeDaisy Switch 2 $TAG" \
             --notes "Download the NRO and save it as /switch/pokedaisy/pokedaisy.nro on your SD card.
 

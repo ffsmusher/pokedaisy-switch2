@@ -97,7 +97,7 @@ own notices. This independent port is unaffiliated with Nintendo and the origina
 
 ## Automated builds and releases
 
-[GitHub Actions](https://github.com/ffsmusher/pokedaisy-switch2/actions/workflows/nro.yml) builds every push to main. Each successful main push publishes a new release tagged `<PokeDaisy version>-switch2.<run number>` at the exact commit built, with only `pokedaisy.nro` attached. For example, workflow run 13 with PokeDaisy 1.7.2 produces `1.7.2-switch2.13`. The version comes from `sources.json`. Manual builds without a release tag produce artifacts only. Download the PokeDaisy-Switch2 artifact from a successful run for the standalone NRO, SD-ready ZIP and SHA-256 checksums.
+[GitHub Actions](https://github.com/ffsmusher/pokedaisy-switch2/actions/workflows/nro.yml) builds every push to main. Each successful main push publishes a new release tagged `<PokeDaisy version>-nx2-<run number>` at the exact commit built, with only `pokedaisy.nro` attached. For example, workflow run 13 with PokeDaisy 1.7.2 produces `1.7.2-nx2-13`. The version comes from `sources.json`. Manual builds without a release tag produce artifacts only. Download the PokeDaisy-Switch2 artifact from a successful run for the standalone NRO, SD-ready ZIP and SHA-256 checksums.
 
 For a named version, push a new tag in the same format using the pinned PokeDaisy version to publish only the standalone NRO to [Releases](https://github.com/ffsmusher/pokedaisy-switch2/releases) after the build passes. Existing releases are never overwritten.
 If a tag build fails while its main build succeeded, run the workflow manually on main and enter the existing tag in release_tag. It will reuse the successful main push artifact for that exact commit. Leave release_tag blank for a new build.
