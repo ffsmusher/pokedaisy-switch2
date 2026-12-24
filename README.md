@@ -44,6 +44,14 @@ If the list is empty, check that the ROMs are in `DATA/roms/` beside the NRO you
 
 Back up your existing `DATA` folder first. If your old app folder has a revision suffix and `/switch/pokedaisy/` does not exist, rename the old folder to `pokedaisy`. Replace the old NRO with `pokedaisy.nro` and keep `DATA` in place. If both folders exist, keep both backups and check your saves before merging them. Future updates only require replacing the NRO.
 
+## Randomizer
+
+Open **Tools > Randomizer**, choose a game, and use A or Left/Right to change options. X rolls a new seed. Press + to review, then + again to create the copy. Keep enough free space for the uncompressed game. The copy appears beside the source as `<game> - Random <seed>.<extension>`. Existing files and saves are left alone.
+
+Use original English releases of Red, Blue, Yellow, Gold, Silver, Crystal, Ruby and Sapphire (revision 2), FireRed and LeafGreen (revision 1), Emerald, Platinum (revision 1), HeartGold, SoulSilver, Black, White, Black 2 or White 2. Yellow requires random starters to stay off.
+
+Options include wild encounters, trainers, levels, starters, base stats and abilities where available. This native port implements a subset of the desktop options. Seeds can produce different results on Windows.
+
 ## Compatibility
 
 - Game Boy, Game Boy Color and Game Boy Advance use mGBA.
