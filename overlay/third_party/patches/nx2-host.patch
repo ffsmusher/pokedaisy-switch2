@@ -184,7 +184,19 @@
  bool pk_ndsm_rom_code(char out[5])
 --- a/shared/src/commonMain/cpp/nds/pk_nds_music.cpp
 +++ b/shared/src/commonMain/cpp/nds/pk_nds_music.cpp
-@@ -94,8 +94,8 @@
+@@ -63,6 +63,11 @@
+ bool pk_nds_music_begin(NDS* live, int sampleRate)
+ {
+     music.playing = false;
++#if defined(__SWITCH2__) && defined(JIT_ENABLED)
++    // Even with args.JIT unset, constructing NDS constructs the JIT compiler.
++    // Refuse before serializing the game or allocating a second code buffer.
++    return false;
++#else
+     if (!live) return false;
+     Savestate save;
+     pk_nds_wide_sync();   // EXPAND's slices may still be drawing from [live]
+@@ -94,8 +99,8 @@
      n.ARM9.Halt(1);
      // Nobody sees its screens: no 2D lines, no 3D, no display capture (which would draw anyway). Half its time a frame
      // went on them (Black: 1.0 -> 0.45 ms on the Mac), and the copy runs beside a game going 2-4x on the device.
@@ -195,6 +207,14 @@
      // Whatever the SPU had mixed but not handed out yet belongs to the game's own stream.
      int16_t drop[2048];
      while (n.SPU.ReadOutput(drop, 1024) > 0) {}
+@@ -105,6 +110,7 @@
+     for (auto& c : music.cnt) c = 0;
+     music.playing = true;
+     return true;
++#endif
+ }
+ 
+ bool pk_nds_music_streamed(NDS* live)
 --- a/shared/src/commonMain/cpp/nds/pk_nds_smooth.cpp
 +++ b/shared/src/commonMain/cpp/nds/pk_nds_smooth.cpp
 @@ -118,16 +118,7 @@

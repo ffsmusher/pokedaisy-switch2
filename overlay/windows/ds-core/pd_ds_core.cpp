@@ -1742,7 +1742,13 @@ RETRO_API bool retro_load_game(const struct retro_game_info* game)
     pd_hud probe {};
     probe.active = PD_ENV_PROBE;
     hudHost = env_cb && env_cb(PD_ENV_SET_HUD, &probe) && probe.active == 1;
+#if defined(__SWITCH2__) && defined(JIT_ENABLED)
+    // The secondary sound console would allocate NX2's single JIT code buffer again.
+    overlay_ff_steady_host(false);
+    fprintf(stderr, "NX2: JIT fast-forward uses regular audio or mute\n");
+#else
     overlay_ff_steady_host(steadyMusic.connect(env_cb));
+#endif
     overlay_hud_host(hudHost, env_cb);
     pd_companion ask {};
     ask.active = PD_ENV_PROBE;
