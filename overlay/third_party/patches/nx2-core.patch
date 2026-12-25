@@ -901,7 +901,37 @@
  }
  
  SoftRenderer::~SoftRenderer()
-@@ -427,6 +430,23 @@
+@@ -94,6 +97,18 @@
+ 
+ void SoftRenderer::DrawScanline(u32 line)
+ {
++    // Skip only pixel generation. GPU register updates, FIFO, IRQs and DMA
++    // run in the caller. A capture writes emulated VRAM even on hidden frames.
++    if (GPU.SkippingFrame)
++    {
++        if (!GPU.CaptureEnable) return;
++        // Capture can be armed after line 215 picked the next render.
++        // Supply fresh 3D and the first sprite line before the capture reads.
++        GPU.SkippingFrame = false;
++        Start3DRendering();
++        DrawSprites(line);
++    }
++
+     u32 *dstA, *dstB;
+     u32 dstoffset = 256 * line;
+     if (GPU.ScreenSwap)
+@@ -159,6 +174,10 @@
+ 
+ void SoftRenderer::DrawSprites(u32 line)
+ {
++    // Skip only pixel generation. GPU register updates, FIFO, IRQs and DMA
++    // run in the caller. A capture writes emulated VRAM even on hidden frames.
++    if (GPU.SkippingFrame) return;
++
+     Rend2D_A->DrawSprites(line);
+     Rend2D_B->DrawSprites(line);
+ }
+@@ -427,6 +446,23 @@
  
  void SoftRenderer::ExpandColor(u32* dst)
  {
@@ -925,7 +955,7 @@
      // convert to 32-bit BGRA
      // note: 32-bit RGBA would be more straightforward, but
      // BGRA seems to be more compatible (Direct2D soft, cairo...)
-@@ -441,6 +461,7 @@
+@@ -441,6 +477,7 @@
  
          *(u64*)&dst[i] = c | ((c & 0x00C0C0C000C0C0C0) >> 6) | 0xFF000000FF000000;
      }

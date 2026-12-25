@@ -1747,6 +1747,24 @@ void pd_nx2_wide_report()
     wideFrameTicks = rowTicks = wideFrames = parallelFrames = 0;
 }
 
+static void queueNextSlices(bool drawNext)
+{
+    // The slices for the next frame: the lists swapped at this frame's VBlank are what the main renderer draws next.
+    // Not for a frame no one will see: its slices would be drawn over before they're shown.
+    wide.pool.jobs.clear();
+    for (Slice& s : wide.slices) {
+        if (s.verts[0].empty()) continue;
+        std::swap(s.shown, s.image);   // the one just shown (pk_nds_wide_check); the other is drawn over
+        s.image.valid = false;
+        std::swap(s.hi, s.hiShown);
+        s.hiShownValid = s.hiValid;
+        s.hiValid = false;
+        s.drawMid = wide.midShow && wide.midReady;
+        if (drawNext && s.active) wide.pool.jobs.push_back(&s);
+    }
+    drawSlices();
+}
+
 bool pk_nds_wide_frame(NDS* nds, const uint32_t* top, bool draw, bool margins, bool drawNext, bool battle)
 {
     if (!wide.on || nds != wide.nds || !top) return false;
@@ -1766,6 +1784,12 @@ bool pk_nds_wide_frame(NDS* nds, const uint32_t* top, bool draw, bool margins, b
     else if (draw) {
         u16 mb = masterBrightnessA(nds->GPU);
         if (!((mb >> 14) & 3) || !(mb & 31)) takeFill(top);
+    }
+    if (!draw) {
+        // Even the last hidden frame must prepare the next visible margins.
+        // Its own overlays, background decoding and composition are unnecessary.
+        queueNextSlices(drawNext);
+        return false;
     }
     // A battle: its background layer, BG3 - a text BG (mode 0-2), shown - drawn on past the screen.
     const Shown2D& unitA = shown(nds);
@@ -2229,20 +2253,7 @@ bool pk_nds_wide_frame(NDS* nds, const uint32_t* top, bool draw, bool margins, b
         p.fx = compose.fx;
         p.fxTargets = (compose.fx3D ? 1u : 0u) | (compose.fxBackdrop ? 0x20u : 0u);
     }
-    // The slices for the next frame: the lists swapped at this frame's VBlank are what the main renderer draws next.
-    // Not for a frame no one will see: its slices would be drawn over before they're shown.
-    wide.pool.jobs.clear();
-    for (Slice& s : wide.slices) {
-        if (s.verts[0].empty()) continue;
-        std::swap(s.shown, s.image);   // the one just shown (pk_nds_wide_check); the other is drawn over
-        s.image.valid = false;
-        std::swap(s.hi, s.hiShown);
-        s.hiShownValid = s.hiValid;
-        s.hiValid = false;
-        s.drawMid = wide.midShow && wide.midReady;
-        if (drawNext && s.active) wide.pool.jobs.push_back(&s);
-    }
-    drawSlices();
+    queueNextSlices(drawNext);
     wideFrameTicks += armGetSystemTick() - wideStart;
     ++wideFrames;
     return draw;

@@ -1,5 +1,6 @@
 #ifdef PD_SWITCH
 #include "ds_launch.h"
+#include "ds_ff.h"
 #endif
 /* PokeDaisy Linux: an SDL2 frontend for the PokeDaisy libretro cores. The companion, HUD, quick menu, FLY / PC /
  * REPEL / BIKE and EXPAND are the cores' own (libretro/, libretro/armgba/), so this host shows exactly what the
@@ -2967,6 +2968,9 @@ static SDL_Texture *sideBarsTex[2];
 static int sideBarsTexW[2], sideBarsTexH[2];
 static bool coreSceneSpeeds;    // the core asked (PD_ENV_SET_SCENE_SPEED's probe): GAME SPEED is its row too
 static int ffSpeedNow = 1;
+#ifdef PD_SWITCH
+static struct pd_ds_draw_plan dsPlan = {1, 1};
+#endif
 static bool audioRealtime; // PD_ENV_SET_AUDIO_REALTIME (defined with the audio below)
 static bool hwOn; // the core draws into an OpenGL framebuffer this host reads back (the Dolphin core)
 
@@ -3421,6 +3425,12 @@ static bool environment(unsigned cmd, void *data) {
     if (data)
       *(int *)data = 3;
     return true;
+#ifdef PD_SWITCH
+  case PD_ENV_DS_DRAW_PLAN:
+    if (!data || !coreIsDs) return false;
+    *(struct pd_ds_draw_plan *)data = dsPlan;
+    return true;
+#endif
   case RETRO_ENVIRONMENT_GET_FASTFORWARDING:
     *(bool *)data = ffNow;
     return true;
@@ -5344,6 +5354,8 @@ static void perf_frame(uint64_t start, double hz) {
   static int env = -1, n, late;
   static long frames;
   static double sum, worst, presents, emus;
+  static double ffMs;
+  static unsigned ffEmulated, ffBatches;
   static uint64_t windowStart;
   if (env < 0)
     env = getenv("POCKET_PERF") != NULL;
@@ -5365,6 +5377,11 @@ static void perf_frame(uint64_t start, double hz) {
     windowStart = end;
   n++;
   frames += ffSpeedNow;
+  if (coreIsDs && ffNow && ffSpeedNow > 1) {
+    ffMs += work;
+    ffEmulated += ffSpeedNow;
+    ++ffBatches;
+  }
   sum += work;
   if(coreIsDs) {
     // Screen-paced frames include the intentional vsync wait in work.
@@ -5392,6 +5409,12 @@ static void perf_frame(uint64_t start, double hz) {
             vsyncPaced ? "paced by the screen" : "paced by the timer", audio ? SDL_GetQueuedAudioSize(audio) : 0,
             coreIsDs && dsModeName ? ", DS " : "", coreIsDs && dsModeName ? dsModeName : "");
     if(coreIsDs) {
+      if (ffMs > 0)
+        fprintf(stderr, "NX2: FF active %.2f s, game %.1f fps, display %.1f fps, %.2f frames/batch\n",
+                ffMs / 1000, ffEmulated * 1000.0 / ffMs, ffBatches * 1000.0 / ffMs,
+                (double)ffEmulated / ffBatches);
+      ffMs = 0;
+      ffEmulated = ffBatches = 0;
       extern void pd_jit_report(unsigned);
       pd_jit_report(n);
       fprintf(stderr,"NX2: compact texture rows %u/%u (%.1f%% skipped)\n",
@@ -7247,9 +7270,19 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
     // last audio batch, so the picture and the sound slow together. Fast-forward still wins.
     static int speedTick;
     static double speedAccum;
+#ifdef PD_SWITCH
+    // The general timing logger clears emuMs after each presentation.
+    static double dsFfCost;
+    if (!ff || !coreIsDs || ffWait) dsFfCost = 0;
+#endif
     int slowEvery = 1;
     if (ff) {
-      runs = pd_ff_runs(1000.0 / hz, emuMs, hostSet.ffSpeed); // pd_ff.h
+#ifdef PD_SWITCH
+      if (coreIsDs)
+        runs = pd_ds_ff_runs(hostSet.ffSpeed, ffWait, dsFfCost);
+      else
+#endif
+        runs = pd_ff_runs(1000.0 / hz, emuMs, hostSet.ffSpeed); // pd_ff.h
       speedAccum = 0;
     } else {
       // GAME SPEED (the DS core's row, and the GBA / Game Boy core's where it says SCENE SPEEDS work), or the scene's.
@@ -7338,7 +7371,13 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
 #endif
       for (int i = 0; i < runs && running; i++) {
         if (traceFirstDs) fprintf(stderr,"R4: entering first frame\n");
+#ifdef PD_SWITCH
+        if (ff && coreIsDs) dsPlan = pd_ds_plan(i, runs);
+#endif
         core.run();
+#ifdef PD_SWITCH
+        dsPlan = pd_ds_plan(0, 1); // rewind and any out-of-band calls draw normally
+#endif
         if (traceFirstDs) { fprintf(stderr,"R4: first frame completed\n"); traceFirstDs=false; }
 #ifdef PD_RETROACHIEVEMENTS
         pd_ra_frame(raCheats); // idle while a cheat is loaded: no unlocks with one in
@@ -7356,6 +7395,10 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
       }
     }
     emuMs = (double)(SDL_GetPerformanceCounter() - t) * 1000.0 / SDL_GetPerformanceFrequency() / (runs > 0 ? runs : 1);
+#ifdef PD_SWITCH
+    if (ff && coreIsDs && runs > 1)
+      dsFfCost = dsFfCost > 0 ? 0.85 * dsFfCost + 0.15 * emuMs : emuMs;
+#endif
 #ifdef PD_RETROACHIEVEMENTS
     {
       const char *raPopup = pd_ra_popup();

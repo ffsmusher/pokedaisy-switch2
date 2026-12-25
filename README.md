@@ -58,6 +58,8 @@ Select a DS game and press **B** to open its ROM options. Choose **JIT + Softwar
 
 Check `DATA/host.log` for `NX2: selected launch`, `DS mode` (0 interpreter, 1 JIT), and `NX2: active renderer`. GPU setup can fall back to software. Both renderers use OunceVK for presentation. Fault-based FastMem remains disabled.
 
+DS fast-forward shows one picture per batch of emulated frames. **MAX** adjusts the batch size based on recent emulation time. Fixed speed settings request a batch size, so actual speed depends on the game. **SMART** returns to normal speed when the game is waiting for input. Check `NX2: FF active` in `DATA/host.log` for game speed and display FPS during fast-forward.
+
 DS fast-forward supports regular audio or mute with JIT. Steady Music requires an interpreter launch because its second DS instance would compete for the single JIT code buffer.
 
 ## Compatibility

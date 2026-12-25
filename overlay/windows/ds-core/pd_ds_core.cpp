@@ -22,6 +22,7 @@
 #include "pk_nds_gl.h"
 #include "pk_nds_gl_desktop.h"
 #include "pd_env.h"
+#include "ds_ff.h"
 extern "C" {
 #include "side_bars.h"
 }
@@ -1587,7 +1588,9 @@ RETRO_API void retro_run(void)
     const int wheelDown = input_cb(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_WHEELDOWN);
     if (wheelUp || wheelDown) overlay_wheel(wheelUp - wheelDown);
     update_touch(showing);
-    pk_ndsm_set_draw(true, true);
+    pd_ds_draw_plan plan{1, 1};
+    if (webFf && env_cb) env_cb(PD_ENV_DS_DRAW_PLAN, &plan);
+    pk_ndsm_set_draw(plan.draw, plan.prepare_next);
     // EXPAND: the engine's own widescreen, on while the picture is laid out for a wide window. Without this the 3D is
     // only drawn for the screen and the margins would stay black.
     const bool wantWide = layout.mode == Layout::Wide;
@@ -1629,7 +1632,15 @@ RETRO_API void retro_run(void)
     static int audioRuns = 0;
     if (audioLog && (++audioRuns % 60) == 0) fprintf(stderr, "ds audio: %d frames\n", frames);
     const auto draw8=Timer8::now();
-    compose();
+    // Keep the last submitted canvas until a complete picture is available.
+    // Input, audio, saves and game events still advance on every emulated frame.
+    const bool visible = pk_ndsm_frame_drawn();
+    if (visible) compose();
+    static unsigned ffFrames = 0, ffPictures = 0;
+    if (webFf) {
+        ++ffFrames;
+        ffPictures += visible;
+    }
     const auto finish8=Timer8::now();
     static double pre8=0,emu8=0,audio8=0,compose8=0;
     static int count8=0;
@@ -1639,6 +1650,10 @@ RETRO_API void retro_run(void)
     audio8+=Ms8(draw8-end8).count();
     compose8+=Ms8(finish8-draw8).count();
     if(++count8==300) {
+      if (ffFrames)
+          fprintf(stderr, "NX2: FF emulated %u, composed %u, hidden %u\n",
+                  ffFrames, ffPictures, ffFrames - ffPictures);
+      ffFrames = ffPictures = 0;
       pd_nx2_wide_report();
 #ifdef JIT_ENABLED
       const auto jitStats = melonDS::ARMJIT_Global::TakeCodeMemStats();
