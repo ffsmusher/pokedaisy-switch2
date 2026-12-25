@@ -1,6 +1,36 @@
 --- a/src/ARMJIT.cpp
 +++ b/src/ARMJIT.cpp
-@@ -103,6 +103,12 @@
+@@ -92,6 +92,29 @@
+     return 0;
+ }
+ 
++#ifdef __SWITCH2__
++// ARM_Ret has saved CPSR and Cycles. Commit time only on a hit. The
++// outer Execute loop accounts for the last block and handles IRQ/halt.
++extern "C" JitBlockEntry pd_chain_block(ARM* cpu) noexcept
++{
++    if (cpu->StopExecution) return nullptr;
++    auto& machine = cpu->NDS;
++    const u32 num = cpu->Num;
++    auto& time = num ? machine.ARM7Timestamp : machine.ARM9Timestamp;
++    const u64 next = time + cpu->Cycles;
++    if (next >= (num ? machine.ARM7Target : machine.ARM9Target)) return nullptr;
++    const u32 pc = cpu->R[15] - ((cpu->CPSR & 0x20) ? 2 : 4);
++    const u32 offset = pc - cpu->FastBlockLookupStart;
++    if (offset >= cpu->FastBlockLookupSize || !cpu->FastBlockLookup) return nullptr;
++    // Never retain a successor across writes or a JIT cache reset.
++    auto entry = machine.JIT.LookUpBlock(num, cpu->FastBlockLookup, offset, pc);
++    if (!entry) return nullptr;
++    time = next;
++    cpu->Cycles = 0;
++    return entry;
++}
++#endif
++
+ template <typename T, int ConsoleType>
+ T SlowRead9(u32 addr, ARMv5* cpu)
+ {
+@@ -103,6 +126,12 @@
          val = *(T*)&cpu->ITCM[addr & 0x7FFF];
      else if ((addr & cpu->DTCMMask) == cpu->DTCMBase)
          val = *(T*)&cpu->DTCM[addr & 0x3FFF];
@@ -13,7 +43,7 @@
      else if (std::is_same<T, u32>::value)
          val = NDS::Current->ARM9Read32(addr);
      else if (std::is_same<T, u16>::value)
-@@ -123,7 +129,13 @@
+@@ -123,7 +152,13 @@
      addr &= ~(sizeof(T) - 1);
  
      T val;
@@ -28,7 +58,7 @@
          val = NDS::Current->ARM7Read32(addr);
      else if (std::is_same<T, u16>::value)
          val = NDS::Current->ARM7Read16(addr);
-@@ -150,6 +162,14 @@
+@@ -150,6 +185,14 @@
      {
          *(T*)&cpu->DTCM[addr & 0x3FFF] = val;
      }
@@ -43,7 +73,7 @@
      else if (std::is_same<T, u32>::value)
      {
          NDS::Current->ARM9Write32(addr, val);
-@@ -169,7 +189,15 @@
+@@ -169,7 +212,15 @@
  {
      addr &= ~(sizeof(T) - 1);
  
@@ -60,7 +90,50 @@
          NDS::Current->ARM7Write32(addr, val);
      else if (std::is_same<T, u16>::value)
          NDS::Current->ARM7Write16(addr, val);
-@@ -181,6 +209,35 @@
+@@ -177,10 +228,65 @@
+         NDS::Current->ARM7Write8(addr, val);
+ }
+ 
++// The AArch64 block-transfer scratch uses 64-bit slots for 32-bit registers.
++// Pair consecutive guest words without imposing an 8-byte alignment on RAM.
++template<bool Write>
++static inline void TransferWords(u8* ptr, u64* data, u32 count)
++{
++    u32 i = 0;
++#if defined(__aarch64__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
++    for (; i + 1 < count; i += 2)
++    {
++        u64 pair;
++        if constexpr (Write)
++        {
++            pair = u32(data[i]) | (data[i+1] << 32);
++            memcpy(ptr + 4*i, &pair, 8);
++        }
++        else
++        {
++            memcpy(&pair, ptr + 4*i, 8);
++            data[i] = u32(pair);
++            data[i+1] = pair >> 32;
++        }
++    }
++#endif
++    for (; i < count; ++i)
++    {
++        u32 word;
++        if constexpr (Write)
++        {
++            word = u32(data[i]);
++            memcpy(ptr + 4*i, &word, 4);
++        }
++        else
++        {
++            memcpy(&word, ptr + 4*i, 4);
++            data[i] = word;
++        }
++    }
++}
++
+ template <bool Write, int ConsoleType>
  void SlowBlockTransfer9(u32 addr, u64* data, u32 num, ARMv5* cpu)
  {
      addr &= ~0x3;
@@ -75,20 +148,7 @@
 +            {
 +                auto* ptr = dtcm ? cpu->DTCM + (addr & 0x3FFF)
 +                                 : cpu->NDS.MainRAM + (addr & cpu->NDS.MainRAMMask);
-+                for (u32 i = 0; i < num; i++)
-+                {
-+                    u32 word;
-+                    if constexpr (Write)
-+                    {
-+                        word = (u32)data[i];
-+                        memcpy(ptr + 4*i, &word, 4);
-+                    }
-+                    else
-+                    {
-+                        memcpy(&word, ptr + 4*i, 4);
-+                        data[i] = word;
-+                    }
-+                }
++                TransferWords<Write>(ptr, data, num);
 +                return;
 +            }
 +        }
@@ -96,7 +156,24 @@
      for (u32 i = 0; i < num; i++)
      {
          if (Write)
-@@ -709,6 +766,9 @@
+@@ -195,6 +301,16 @@
+ void SlowBlockTransfer7(u32 addr, u64* data, u32 num)
+ {
+     addr &= ~0x3;
++    if constexpr (!Write && ConsoleType == 0)
++    {
++        auto& machine = *NDS::Current;
++        const u32 offset = addr & machine.MainRAMMask;
++        if ((addr >> 24) == 2 && num <= (machine.MainRAMMask + 1 - offset) / 4)
++        {
++            TransferWords<false>(machine.MainRAM + offset, data, num);
++            return;
++        }
++    }
+     for (u32 i = 0; i < num; i++)
+     {
+         if (Write)
+@@ -709,6 +825,9 @@
              if (!translatedAddr)
              {
                  Log(LogLevel::Warn,"literal in non executable memory?\n");
@@ -106,7 +183,7 @@
              }
              if (InvalidLiterals.Find(translatedAddr) == -1)
              {
-@@ -819,7 +879,8 @@
+@@ -819,7 +938,8 @@
          bool secondaryFlagReadCond = !canCompile || (instrs[i - 1].BranchFlags & (branch_FollowCondTaken | branch_FollowCondNotTaken));
          if (instrs[i - 1].Info.ReadFlags != 0 || secondaryFlagReadCond)
              FloodFillSetFlags(instrs, i - 2, !secondaryFlagReadCond ? instrs[i - 1].Info.ReadFlags : 0xF);
@@ -116,6 +193,25 @@
  
      if (numLiterals)
      {
+--- a/src/ARMJIT_A64/ARMJIT_Linkage.S
++++ b/src/ARMJIT_A64/ARMJIT_Linkage.S
+@@ -58,6 +58,16 @@
+     str RCycles, [RCPU, ARM_Cycles_offset]
+     str RCPSR, [RCPU, ARM_CPSR_offset]
+ 
++#ifdef __SWITCH2__
++    // Reuse the existing dispatch frame. x27-x29 are callee-saved.
++    mov x0, RCPU
++    bl pd_chain_block
++    cbz x0, .Lpd_exit_dispatch
++    mov RCycles, wzr
++    br x0
++.Lpd_exit_dispatch:
++#endif
++
+     ldp x29, x30, [sp, #80]
+     ldp x27, x28, [sp, #64]
+     ldp x25, x26, [sp, #48]
 --- a/src/ARMJIT_A64/ARMJIT_LoadStore.cpp
 +++ b/src/ARMJIT_A64/ARMJIT_LoadStore.cpp
 @@ -114,7 +114,8 @@
@@ -786,7 +882,17 @@
  
 --- a/src/GPU_Soft.cpp
 +++ b/src/GPU_Soft.cpp
-@@ -35,7 +35,7 @@
+@@ -19,6 +19,9 @@
+ #include "NDS.h"
+ #include "GPU_Soft.h"
+ #include "GPU_ColorOp.h"
++#ifdef __aarch64__
++#include <arm_neon.h>
++#endif
+ 
+ namespace melonDS
+ {
+@@ -35,7 +38,7 @@
  
      Rend2D_A = std::make_unique<SoftRenderer2D>(GPU.GPU2D_A, *this);
      Rend2D_B = std::make_unique<SoftRenderer2D>(GPU.GPU2D_B, *this);
@@ -795,6 +901,38 @@
  }
  
  SoftRenderer::~SoftRenderer()
+@@ -427,6 +430,23 @@
+ 
+ void SoftRenderer::ExpandColor(u32* dst)
+ {
++#ifdef __aarch64__
++    // RGB666 -> opaque BGRA8888. Replicate each channel's top two bits.
++    for (int i = 0; i < 256; i += 16)
++    {
++        auto px = vld4q_u8(reinterpret_cast<const u8*>(dst + i));
++        auto expand = [](uint8x16_t x) {
++            auto high = vshlq_n_u8(x, 2);
++            return vorrq_u8(high, vshrq_n_u8(high, 6));
++        };
++        const auto red = expand(px.val[0]);
++        px.val[0] = expand(px.val[2]);
++        px.val[1] = expand(px.val[1]);
++        px.val[2] = red;
++        px.val[3] = vdupq_n_u8(255);
++        vst4q_u8(reinterpret_cast<u8*>(dst + i), px);
++    }
++#else
+     // convert to 32-bit BGRA
+     // note: 32-bit RGBA would be more straightforward, but
+     // BGRA seems to be more compatible (Direct2D soft, cairo...)
+@@ -441,6 +461,7 @@
+ 
+         *(u64*)&dst[i] = c | ((c & 0x00C0C0C000C0C0C0) >> 6) | 0xFF000000FF000000;
+     }
++#endif
+ }
+ 
+ 
 --- a/src/NDS.cpp
 +++ b/src/NDS.cpp
 @@ -75,7 +75,7 @@

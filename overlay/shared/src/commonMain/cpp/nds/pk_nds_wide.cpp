@@ -143,7 +143,7 @@ struct Pool {
     int active = 0;
     u64 generation = 0;
     bool quit = false;
-    int busy = 0;
+    std::atomic<int> busy {0};
     std::vector<Slice*> jobs;
     std::atomic<int> next {0};
     bool pending = false;   // handed out, not waited for yet
@@ -275,8 +275,9 @@ void drawSliceHires(Slice& s, Drawer& d)
 // Line 192: VBlank is next, which latches the 3D registers the slices still being drawn read (waitSlices).
 void onVisibleEnd(GPU& gpu, void*)
 {
-    waitSlices();
+    // Snapshot the independent 2D registers while the last 3D slices finish.
     takeShown2D(shown2D, gpu);
+    waitSlices();
 }
 
 // What the frame on screen was drawn with: the snapshot, or (no frame run since the hook went in) the live state.
@@ -1323,12 +1324,11 @@ void helperLoop(int id)
             seen = p.generation;
         }
         takeJobs(wide.drawers[id]);
-        bool last;
-        {
+        // Only the last worker needs to synchronize with a sleeping waiter.
+        if (p.busy.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             std::lock_guard<std::mutex> l(p.lock);
-            last = --p.busy == 0;
+            p.done.notify_one();
         }
-        if(last) p.done.notify_one();
     }
 }
 
@@ -1368,17 +1368,14 @@ void waitSlices()
 {
     Pool& p = wide.pool;
     if (!p.pending) return;
-    std::unique_lock<std::mutex> l(p.lock);
-    if (p.busy) {
+    if (p.busy.load(std::memory_order_acquire)) {
         const auto tick = armGetSystemTick();
         // Claim outstanding slices before sleeping. Jobs stay immutable until
         // this barrier returns and each drawer owns its renderer and scratch.
-        if (p.next.load() < (int)p.jobs.size()) {
-            l.unlock();
+        if (p.next.load() < (int)p.jobs.size())
             takeJobs(wide.drawers[HELPERS]);
-            l.lock();
-        }
-        p.done.wait(l, [&] { return p.busy == 0; });
+        std::unique_lock<std::mutex> l(p.lock);
+        p.done.wait(l, [&] { return p.busy.load(std::memory_order_acquire) == 0; });
         pd_wide_wait(armGetSystemTick()-tick);
     }
     p.pending = false;
