@@ -708,7 +708,41 @@
          NDS::Current->ARM7Write32(addr, val);
      else if (std::is_same<T, u16>::value)
          NDS::Current->ARM7Write16(addr, val);
-@@ -1068,14 +1099,6 @@
+@@ -182,4 +213,33 @@
+ {
+     addr &= ~0x3;
++    // ARM9 LDM/STM. A single 4 KiB page cannot cross a DTCM mapping
++    // or RAM mirror. Leave executable RAM stores on the invalidating path.
++    if constexpr (ConsoleType == 0)
++    {
++        if (num <= (4096 - (addr & 4095)) / 4 && addr >= cpu->ITCMSize)
++        {
++            const bool dtcm = (addr & cpu->DTCMMask) == cpu->DTCMBase;
++            if (dtcm || (!Write && (addr >> 24) == 2))
++            {
++                auto* ptr = dtcm ? cpu->DTCM + (addr & 0x3FFF)
++                                 : cpu->NDS.MainRAM + (addr & cpu->NDS.MainRAMMask);
++                for (u32 j = 0; j < num; ++j)
++                {
++                    u32 word;
++                    if constexpr (Write)
++                    {
++                        word = static_cast<u32>(data[j]);
++                        std::memcpy(ptr + j * 4, &word, sizeof(word));
++                    }
++                    else
++                    {
++                        std::memcpy(&word, ptr + j * 4, sizeof(word));
++                        data[j] = word;
++                    }
++                }
++                return;
++            }
++        }
++    }
+     for (u32 i = 0; i < num; i++)
+     {
+@@ -1068,14 +1128,6 @@
      }
  }
  

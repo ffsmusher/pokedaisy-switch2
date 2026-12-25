@@ -2860,6 +2860,25 @@ static bool dsTextureValid;
 static unsigned dsReused,dsUploads;
 static SDL_Texture *dsSmall[2], *dsActive;
 static bool dsSmallFailed;
+#if defined(__SWITCH2__) && __has_include(<ouncevk/profile.h>)
+#include <ouncevk/profile.h>
+#define PD_OUNCE_PROFILE 1
+static struct ouncevk_profile dsProfile;
+#endif
+static unsigned dsRowsSent, dsRowsTotal;
+static int dsFirst, dsEnd;
+static bool dsPairValid;
+
+// The inactive texture is two uploads old. Include the previous delta too.
+// Compare in bands so a static DS panel need not cross the GL/Vulkan bridge.
+static void ds_changed_rows(const uint8_t *a, const uint8_t *b, int pitch,
+                            int height, int *first, int *end) {
+  int lo=0, hi=height;
+  while(hi-lo>=8 && !memcmp(a+lo*pitch,b+lo*pitch,8*pitch)) lo+=8;
+  while(hi-lo>=8 && !memcmp(a+(hi-8)*pitch,b+(hi-8)*pitch,8*pitch)) hi-=8;
+  *first=lo;
+  *end=hi;
+}
 static unsigned dsSmallUploads, dsSlowFrames, dsGaps;
 static uint64_t dsLastEnd, dsUploadTicks, dsMaxUpload;
 static double dsMaxWork, dsMaxGap;
@@ -2867,6 +2886,7 @@ static double dsMaxWork, dsMaxGap;
 static void ds_reset_timing(void) {
   dsLastEnd=dsUploadTicks=dsMaxUpload=0;
   dsMaxWork=dsMaxGap=0;
+  dsRowsSent=dsRowsTotal=0;
   dsSmallUploads=dsSlowFrames=dsGaps=0;
 }
 static void ds_free_small(void) {
@@ -2875,7 +2895,7 @@ static void ds_free_small(void) {
     dsSmall[i]=NULL;
   }
   dsActive=NULL;
-  dsSmallFailed=dsTextureValid=false;
+  dsPairValid=dsSmallFailed=dsTextureValid=false;
 }
 static SDL_Texture *ds_display_texture(void) {
   return coreIsDs && dsActive ? dsActive : frameTexture;
@@ -2893,13 +2913,30 @@ static int ds_upload(const SDL_Rect *r,const void *pixels,int pitch,bool packed)
         texture_nearest(dsSmall[slot]);
       }
     }
-    if(dsSmall[slot] && SDL_UpdateTexture(dsSmall[slot],r,pixels,pitch)==0) {
+    int first=0, end=r->h;
+    bool comparable=dsActive && dsTextureValid && frameCopy &&
+                    frameCopyW==r->w && frameCopyH==r->h;
+    if(comparable)
+      ds_changed_rows(pixels,(const uint8_t*)frameCopy,pitch,r->h,&first,&end);
+    SDL_Rect dirty=*r;
+    if(comparable && dsPairValid && first<end) {
+      dirty.y=first<dsFirst ? first : dsFirst;
+      dirty.h=(end>dsEnd ? end : dsEnd)-dirty.y;
+    }
+    if(dsSmall[slot] && SDL_UpdateTexture(dsSmall[slot],&dirty,
+         (const uint8_t*)pixels+dirty.y*pitch,pitch)==0) {
+      dsFirst=first;
+      dsEnd=end;
+      dsPairValid=comparable;
+      dsRowsSent+=dirty.h;
+      dsRowsTotal+=r->h;
       dsActive=dsSmall[slot];
       ++dsSmallUploads;
       return 0;
     }
     dsSmallFailed=true;
   }
+  dsPairValid=false;
   dsActive=NULL;
   return SDL_UpdateTexture(frameTexture,r,pixels,pitch);
 }
@@ -5354,6 +5391,17 @@ static void perf_frame(uint64_t start, double hz) {
     if(coreIsDs) {
       extern void pd_jit_report(unsigned);
       pd_jit_report(n);
+      fprintf(stderr,"NX2: compact texture rows %u/%u (%.1f%% skipped)\n",
+              dsRowsSent,dsRowsTotal,dsRowsTotal ? 100.0*(dsRowsTotal-dsRowsSent)/dsRowsTotal : 0.);
+#ifdef PD_OUNCE_PROFILE
+      if(ouncevk_profile_read(&dsProfile,true) && n>0) {
+        const struct ouncevk_profile_timer_stats *t=dsProfile.timers;
+        fprintf(stderr,"NX2: OunceVK per frame submit %.3f acquire %.3f present %.3f wait %.3f ms, %.2f flushes\n",
+                t[OUNCEVK_PROFILE_SUBMIT].total_us/(1000.*n),t[OUNCEVK_PROFILE_ACQUIRE].total_us/(1000.*n),
+                t[OUNCEVK_PROFILE_PRESENT].total_us/(1000.*n),t[OUNCEVK_PROFILE_JOIN].total_us/(1000.*n),
+                (double)dsProfile.flushes/n);
+      }
+#endif
       fprintf(stderr,"R15: %u texture uploads, %u identical frames reused\n",dsUploads,dsReused);
       fprintf(stderr,"R15: compact uploads %u, upload avg %.3f max %.3f ms, work excluding present >16.67 ms %u max %.2f ms, frame gaps >25 ms %u max %.2f ms\n",
               dsSmallUploads,dsUploads ? 1000.0*dsUploadTicks/f/dsUploads : 0.0,
@@ -6182,7 +6230,10 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
   }
   // DS uses L2 for the Companion and R2 for screen switching. Keep the host's DS bindings separate.
   const bool dsGame = strstr(coreName, "_ds_") != NULL;
-  dsActive=NULL; dsTextureValid=false; dsReused=dsUploads=0; ds_reset_timing();
+#ifdef PD_OUNCE_PROFILE
+  if(coreIsDs) ouncevk_profile_read(&dsProfile,true);
+#endif
+  dsActive=NULL; dsPairValid=dsTextureValid=false; dsReused=dsUploads=0; ds_reset_timing();
   coreIsDs = dsGame;
   if(dsGame) pd_switch_spread_cores();
   web_set_game(dsGame);
