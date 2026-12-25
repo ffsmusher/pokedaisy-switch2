@@ -54,14 +54,14 @@ Options include wild encounters, trainers, levels, starters, base stats and abil
 
 ## Experimental DS graphics on Switch 2
 
-With DS Resolution set to Original, hold R while opening a DS game to try native-resolution GPU 3D through OpenGL on OunceVK. Launch without R to compare software 3D. Hold L for the interpreter. Higher resolutions already request GPU rendering. A failed GPU setup falls back to software.
+With DS Resolution set to Original, hold R while opening a DS game to try native-resolution GPU rendering for both 2D and 3D through OpenGL on OunceVK. Launch without R to compare software 3D. Hold L for the interpreter. Higher resolutions already request GPU rendering. A failed GPU setup falls back to software.
 
-Check `DATA/host.log` for `DS RESOLUTION: the 3D is on the GPU at 1x` to confirm startup. The OunceVK timing line alone also appears in software mode. The JIT checks addresses before reading main RAM directly. Fault-based FastMem remains disabled.
+Check `DATA/host.log` for `NX2 3.0: GPU 2D and 3D at 1x` to confirm startup. The OunceVK timing line alone also appears in software mode. Fault-based FastMem remains disabled.
 
 ## Compatibility
 
 - Game Boy, Game Boy Color and Game Boy Advance use mGBA.
-- Nintendo DS uses melonDS with kaiHEN JIT and fast memory disabled. Hold L when
+- Nintendo DS uses [melonDS NX2 3.0](https://github.com/Clutch0011/melonDS-NX2/tree/v3.0) with kaiHEN JIT. Use in-game saves when upgrading because older save states may be incompatible. Hold L when
   opening a DS game to use the interpreter. A failed JIT startup can also trigger this fallback.
 - ZIP and 7z archives are supported. Use one game per archive. Encrypted files
   are unsupported. The ROM and its 7z solid block must each fit within 512 MiB.

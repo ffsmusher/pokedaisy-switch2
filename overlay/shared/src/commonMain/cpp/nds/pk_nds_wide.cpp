@@ -1435,7 +1435,7 @@ void pk_nds_wide_set(NDS* nds, bool on)
     }
     for (Drawer& d : wide.drawers) {
 #ifdef PK_NDS_BANANADS
-        d.renderer = std::make_unique<SoftRenderer3D>(nds->GPU.GPU3D, static_cast<SoftRenderer&>(nds->GetRenderer()));
+        d.renderer = std::make_unique<SoftRenderer3D>(nds->GPU.GPU3D);
         d.renderer->Reset();
 #else
         d.renderer = std::make_unique<SoftRenderer>();

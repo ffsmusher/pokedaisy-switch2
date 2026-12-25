@@ -91,7 +91,7 @@ bool pd_switch_init(const char *dataDir) {
  * idle. The main thread (the emulation and the drawing) moves to core 1 here, before SDL makes its threads, which stay on
  * core 0 with libnx's own; the DS core puts its 3D thread on core 2 (pk_nds_platform.cpp's Thread_Create).
  * POCKET_SWITCH_CORES=0 (a test run's `env`) leaves everything on core 0, to compare. */
-static u64 pubTicks, pubCount;
+
 static unsigned dsCpu[4];
 static u64 wideWaitTicks;
 int pd_ds_lower_worker(void) {
@@ -113,19 +113,17 @@ void pd_ds_worker(int slot) {
 void pd_wide_wait(u64 ticks) { __atomic_fetch_add(&wideWaitTicks,ticks,__ATOMIC_RELAXED); }
 
 void pd_jit_report(unsigned n) {
-  fprintf(stderr,"R15: %llu JIT publications, %.3f ms/frame spent publishing, main CPU %d\n",
-    (unsigned long long)pubCount, (double)armTicksToNs(pubTicks)/1e6/n,(int)svcGetCurrentProcessorNumber());
   int cores[4];
   for(int i=0;i<4;i++) cores[i]=(int)__atomic_load_n(&dsCpu[i],__ATOMIC_ACQUIRE)-1;
   u64 wait=__atomic_exchange_n(&wideWaitTicks,0,__ATOMIC_RELAXED);
   fprintf(stderr,"R15: 3D CPU %d, widescreen CPUs %d/%d/%d (-1 inactive, +100 fallback), waits %.3f ms/frame\n",
     cores[0],cores[1],cores[2],cores[3],(double)armTicksToNs(wait)/1e6/n);
-  pubTicks=pubCount=0;
+
 }
 void pd_switch_spread_cores(void) {
   u64 allowed=0;
   int before=svcGetCurrentProcessorNumber();
-  pubTicks=pubCount=0;
+
   Result rc=svcGetInfo(&allowed,InfoType_CoreMask,CUR_PROCESS_HANDLE,0);
   if(R_SUCCEEDED(rc) && (allowed&2) && (allowed&4)) {
     rc=svcSetThreadCoreMask(CUR_THREAD_HANDLE,1,2);
@@ -234,13 +232,7 @@ bool pd_switch_keyboard(const char *guide, const char *initial, char *out, size_
   return R_SUCCEEDED(rc);
 }
 
-/* ---- a DS game: melonDS's recompiler with fast memory, without it, or the build without the recompiler ----
- * Fast memory (the DS's memory mapped where the recompiled code reaches it directly, its misses through the fault
- * handler: switch/melonds/melonds_switch.py) and the recompiler's code memory are what no other platform tries first, so
- * a start leaves a marker (DATA/ds-recompiler-starting, naming how it started) that only a game that got going
- * (pd_switch_ds_running, about 10 s in) or ended normally takes away. Found at the next start: after fast memory, the
- * recompiler without it from now on (DATA/ds-fastmem-off, holding the version, so the next version tries again); after
- * the recompiler without it, the build without the recompiler, once. Holding L while a DS game starts does that too. */
+/* Leave a startup marker until emulation is stable. Hold L to use the interpreter. */
 static char dsMarker[1024];
 
 #ifdef POCKET_VERSION
@@ -273,36 +265,19 @@ static void write_line(const char *path, const char *text) {
 
 
 #include <kaihen.h>
-static Jit dsjit;
-static bool live;
-void pd_close(void) {
-  if(live){jitClose(&dsjit);live=false;}
+// Probe the service before choosing the core. NX2 owns the actual code buffer.
+static bool pd_probe_jit(void) {
+  Jit probe = {0};
+  Result rc = jitCreate(&probe, 32u << 20);
+  if (R_FAILED(rc)) return false;
+  KaihenJitRange test = {0, 4};
+  memset(jitGetRwAddr(&probe), 0, 4);
+  rc = kaihenJitPublishRanges(&probe, &test, 1);
+  jitClose(&probe);
+  fprintf(stderr, "melonDS NX2 3.0: kaiHEN probe 0x%x\n", rc);
+  return R_SUCCEEDED(rc);
 }
-static bool pd_open_jit(void) {
-  if(live) return true;
-  Result rc=jitCreate(&dsjit,32u<<20);
-  fprintf(stderr,"R4: kaiHEN jitCreate 0x%x\n",rc);
-  if(R_FAILED(rc)) return false;
-  live=true;
-  KaihenJitRange test={0,4};
-  memset(jitGetRwAddr(&dsjit),0,4);
-  rc=kaihenJitPublishRanges(&dsjit,&test,1);
-  fprintf(stderr,"R4: publication test 0x%x\n",rc);
-  if(R_FAILED(rc)){pd_close();return false;}
-  return true;
-}
-void *pd_rw(void){return pd_open_jit()?jitGetRwAddr(&dsjit):NULL;}
-void *pd_rx(void){return live?jitGetRxAddr(&dsjit):NULL;}
-void pd_publish(void *start,void *end){
-  uintptr_t base=(uintptr_t)jitGetRxAddr(&dsjit), a=(uintptr_t)start,b=(uintptr_t)end;
-  if(!live || a<base || b<a || b-base>dsjit.size){fprintf(stderr,"R4: invalid publish range\n");abort();}
-  KaihenJitRange r={a-base,b-a};
-  static bool first=true; if(first){first=false; fprintf(stderr, "R4: publishing first JIT range\n");}
-  u64 started=armGetSystemTick();
-  Result rc=kaihenJitPublishRanges(&dsjit,&r,1);
-  pubTicks+=armGetSystemTick()-started; ++pubCount;
-  if(R_FAILED(rc)){fprintf(stderr,"R4: publish failed 0x%x\n",rc);abort();}
-}
+
 enum pd_switch_ds_mode pd_switch_ds_mode(const char *dataDir) {
   snprintf(dsMarker, sizeof dsMarker, "%s/ds-recompiler-starting", dataDir);
   char offPath[1024], text[64];
@@ -327,7 +302,7 @@ enum pd_switch_ds_mode pd_switch_ds_mode(const char *dataDir) {
     return PD_DS_INTERPRETER;
   }
   write_line(dsMarker,"plain");
-  if (!pd_open_jit()) {
+  if (!pd_probe_jit()) {
     pd_switch_ds_running();
     return PD_DS_INTERPRETER;
   }

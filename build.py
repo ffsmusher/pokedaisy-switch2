@@ -30,8 +30,9 @@ for name, (url, digest) in json.loads((root / "sources.json").read_text()).items
 
 steps = """
 tar xzf /cache/source.tar.gz --strip-components=1
-for dep in mgba zlib melonds dsperate dsperate-lr nested; do
+for dep in mgba zlib melonds-nx2 dsperate dsperate-lr nested; do
     dest=third_party/$dep
+    if [ "$dep" = melonds-nx2 ]; then dest=third_party/melonds; fi
     if [ "$dep" = nested ]; then dest=third_party/dsperate-lr/DSperate; fi
     mkdir -p "$dest"
     tar xzf /cache/$dep.tar.gz --strip-components=1 -C "$dest"

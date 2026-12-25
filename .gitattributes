@@ -1,1 +1,2 @@
 * text=auto eol=lf
+overlay/third_party/patches/nx2-*.patch whitespace=-blank-at-eol,-space-before-tab

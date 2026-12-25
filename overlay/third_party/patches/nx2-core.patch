@@ -1,0 +1,694 @@
+--- a/src/ARMJIT.cpp
++++ b/src/ARMJIT.cpp
+@@ -709,6 +709,9 @@
+             if (!translatedAddr)
+             {
+                 Log(LogLevel::Warn,"literal in non executable memory?\n");
++                // PokeDaisy: it has no code region to watch (CodeMemRegions is null there): read it at run time
++                if (InvalidLiterals.Find(0) == -1)
++                    InvalidLiterals.Add(0);
+             }
+             if (InvalidLiterals.Find(translatedAddr) == -1)
+             {
+@@ -819,7 +822,8 @@
+         bool secondaryFlagReadCond = !canCompile || (instrs[i - 1].BranchFlags & (branch_FollowCondTaken | branch_FollowCondNotTaken));
+         if (instrs[i - 1].Info.ReadFlags != 0 || secondaryFlagReadCond)
+             FloodFillSetFlags(instrs, i - 2, !secondaryFlagReadCond ? instrs[i - 1].Info.ReadFlags : 0xF);
+-    } while(!instrs[i - 1].Info.EndBlock && i < MaxBlockSize && !cpu->Halted && (!cpu->IRQ || (cpu->CPSR & 0x80)));
++    } while(!instrs[i - 1].Info.EndBlock && i < MaxBlockSize && !cpu->Halted && (!cpu->IRQ || (cpu->CPSR & 0x80))
++        && LocaliseCodeAddress(cpu->Num, nextInstrAddr[0]));
+ 
+     if (numLiterals)
+     {
+--- a/src/ARMJIT_A64/ARMJIT_LoadStore.cpp
++++ b/src/ARMJIT_A64/ARMJIT_LoadStore.cpp
+@@ -114,7 +114,8 @@
+ 
+     if (NDS.JIT.LiteralOptimizationsEnabled() && rn == 15 && rd != 15 && offset.IsImm && !(flags & (memop_Post|memop_Store|memop_Writeback)))
+     {
+-        u32 addr = R15 + offset.Imm * ((flags & memop_SubtractOffset) ? -1 : 1);
++        // A Thumb load from PC reads from PC aligned down to a word (pokedaisy: Sacred Gold Reforged froze on picking a move).
++        u32 addr = (Thumb ? (R15 & ~0x2) : R15) + offset.Imm * ((flags & memop_SubtractOffset) ? -1 : 1);
+         
+         if (Comp_MemLoadLiteral(size, flags & memop_SignExtend, rd, addr))
+             return;
+@@ -126,13 +127,13 @@
+         Comp_AddCycles_CDI();
+ 
+     ARM64Reg rdMapped = MapReg(rd);
+-    ARM64Reg rnMapped = MapReg(rn);
++    // PokeDaisy: a Thumb load from PC has no register for PC while literals are baked in (ARM_InstrInfo.cpp leaves it out of
++    // SrcRegs), and it comes here once its literal was written to (InvalidLiterals): the base is known now. Without this it
++    // read from whatever register number "none" is (Platinum froze at its title screen after a few soft resets).
++    ARM64Reg rnMapped = Thumb && rn == 15 ? W3 : MapReg(rn);
+ 
+     if (Thumb && rn == 15)
+-    {
+-        ANDI2R(W3, rnMapped, ~2);
+-        rnMapped = W3;
+-    }
++        MOVI2R(W3, R15 & ~0x2);
+ 
+     if (flags & memop_Store && flags & (memop_Post|memop_Writeback) && rd == rn)
+     {
+--- a/src/GPU.cpp
++++ b/src/GPU.cpp
+@@ -1162,6 +1162,10 @@
+     }
+     else if (VCount == 215)
+     {
++        // PokeDaisy: the next frame's 3D follows SkipDrawNext (not while a display capture reads the picture back).
++        // Only the 3D: BananaDS's 2D runs its own jobs and threads, and draws every line.
++        SkippingFrame = SkipDrawNext && !(CaptureCnt & (1u << 31));
++        if (GPU3D.SmoothBeforeRenderHook) GPU3D.SmoothBeforeRenderHook(GPU3D,GPU3D.SmoothHookUser);
+         Rend->Start3DRendering();
+     }
+     else if (VCount == 262)
+@@ -1269,6 +1273,10 @@
+     }
+     else if (VCount == 192)
+     {
++        // PokeDaisy: the frame's drawing state, before VBlank changes it
++        if (VisibleEndHook)
++            VisibleEndHook(*this, VisibleEndHookUser);
++
+         // VBlank
+ 
+         SetDispStatIRQ(0, 0);
+--- a/src/GPU.h
++++ b/src/GPU.h
+@@ -802,6 +802,21 @@
+ 
+     bool RunFIFO = false;
+ 
++    // PokeDaisy: fast-forward's frame skip, the 3D only. Before each frame the host says whether the next one will be
++    // seen (SkipDrawNext): a frame's line 215 starts the next frame's 3D, so it follows SkipDrawNext, decided at 215
++    // (SkippingFrame, which the 3D renderer reads and which holds through the next frame: no render, no waits, the
++    // lines its 2D asks for are the last ones drawn). BananaDS's 2D runs its own jobs and threads and draws every line.
++    // Engine A's display capture on (the game reads the picture back) draws whatever. Not hardware state: never saved,
++    // and nothing the game reads depends on it.
++public:
++    bool SkipDrawNext = false;
++    bool SkippingFrame = false;
++    // PokeDaisy (pk_nds_wide.cpp): called as line 192 starts, before VBlank's IRQ and DMAs - the game's VBlank handler
++    // then sets the next frame's registers, palettes and sprites - so the host reads what this frame was drawn with.
++    void (*VisibleEndHook)(GPU& gpu, void* user) = nullptr;
++    void* VisibleEndHookUser = nullptr;
++private:
++
+     u16 VMatch[2] {};
+ 
+     std::unique_ptr<Renderer> Rend = nullptr;
+--- a/src/GPU3D.cpp
++++ b/src/GPU3D.cpp
+@@ -181,6 +181,7 @@
+ 
+ void GPU3D::Reset() noexcept
+ {
++    if (SmoothStateHook) SmoothStateHook(*this,false,nullptr,nullptr,SmoothHookUser);
+     CmdFIFO.Clear();
+     CmdPIPE.Clear();
+ 
+@@ -495,11 +496,16 @@
+         CurPolygonRAM = &PolygonRAM[CurRAMBank ? 2048 : 0];
+     }
+ 
+-    file->Var32(&RenderNumPolygons);
++    auto* list = static_cast<Polygon* const*>(RenderPolygonRAM.data());
++    u32 count = RenderNumPolygons;
++    if (SmoothStateHook) SmoothStateHook(*this,file->Saving,&list,&count,SmoothHookUser);
++    file->Var32(&count);
++    if (!file->Saving) RenderNumPolygons = count;
+     if (file->Saving)
+     {
+-        for (const Polygon* p : RenderPolygonRAM)
+-        {
++        for (size_t i=0; i<RenderPolygonRAM.size(); ++i)
++        {
++            const Polygon* p = list[i];
+             u32 index = p ? (p - &PolygonRAM[0]) : UINT32_MAX;
+ 
+             file->Var32(&index);
+@@ -924,6 +930,11 @@
+     return nverts;
+ }
+ 
++int GPU3D::ClipPolygonForHook(Vertex* vertices, int nverts) noexcept
++{
++    return ClipPolygon<true>(*this, vertices, nverts, 0);
++}
++
+ bool ClipCoordsEqual(Vertex* a, Vertex* b)
+ {
+     return a->Position[0] == b->Position[0] &&
+@@ -1062,6 +1073,10 @@
+     {
+         // TODO
+     }
++
++    // PokeDaisy: EXPAND's copies of the polygon (the hook clips its own; nothing here changes)
++    if (WideSubmitHook)
++        WideSubmitHook(*this, TempVertexBuffer, PolygonMode & 0x1 ? 4 : 3, facingview, polytype, WideHookUser);
+ 
+     // clipping
+ 
+@@ -1347,6 +1362,9 @@
+     vertextrans->Position[1] = (vertex[0]*ClipMatrix[1] + vertex[1]*ClipMatrix[5] + vertex[2]*ClipMatrix[9] + vertex[3]*ClipMatrix[13]) >> 12;
+     vertextrans->Position[2] = (vertex[0]*ClipMatrix[2] + vertex[1]*ClipMatrix[6] + vertex[2]*ClipMatrix[10] + vertex[3]*ClipMatrix[14]) >> 12;
+     vertextrans->Position[3] = (vertex[0]*ClipMatrix[3] + vertex[1]*ClipMatrix[7] + vertex[2]*ClipMatrix[11] + vertex[3]*ClipMatrix[15]) >> 12;
++    if (PkZoom != 0x1000)
++        for (int j=0; j<2; ++j)
++            vertextrans->Position[j] = ((s64)vertextrans->Position[j]*PkZoom)>>12;
+ 
+     // this probably shouldn't be.
+     // the way color is handled during clipping needs investigation. TODO
+@@ -1534,6 +1552,7 @@
+     Vertex cube[8];
+     Vertex face[10];
+     int res;
++    bool wideRetried = false; // PokeDaisy
+ 
+     AddCycles(254);
+     GXStat &= ~(1<<1);
+@@ -1571,6 +1590,7 @@
+         cube[i].Position[3] = ((s64)x*ClipMatrix[3] + (s64)y*ClipMatrix[7] + (s64)z*ClipMatrix[11] + (s64)0x1000*ClipMatrix[15]) >> 12;
+     }
+ 
++retest: // PokeDaisy
+     // front face (-Z)
+     face[0] = cube[0]; face[1] = cube[1]; face[2] = cube[2]; face[3] = cube[3];
+     res = ClipPolygon<false>(*this, face, 4, 0);
+@@ -1623,6 +1643,14 @@
+     {
+         GXStat |= (1<<1);
+         return;
++    }
++
++    // PokeDaisy: missed the screen - tried once more in EXPAND's wider view (the hook maps it onto clip space), so the
++    // game draws the models past the screen's edges that its slices show
++    if (!wideRetried && WideBoxHook && WideBoxHook(*this, cube, WideHookUser))
++    {
++        wideRetried = true;
++        goto retest;
+     }
+ }
+ 
+@@ -1636,6 +1664,7 @@
+     PosTestResult[2] = (vertex[0]*ClipMatrix[2] + vertex[1]*ClipMatrix[6] + vertex[2]*ClipMatrix[10] + vertex[3]*ClipMatrix[14]) >> 12;
+     PosTestResult[3] = (vertex[0]*ClipMatrix[3] + vertex[1]*ClipMatrix[7] + vertex[2]*ClipMatrix[11] + vertex[3]*ClipMatrix[15]) >> 12;
+ 
++
+     AddCycles(5);
+ }
+ 
+@@ -1734,6 +1763,15 @@
+ void GPU3D::ExecuteCommand() noexcept
+ {
+     CmdFIFOEntry entry = CmdFIFORead();
++    if (SmoothRecordHook) SmoothRecordHook(entry.Command, entry.Param, SmoothHookUser);
++    RunEntry(entry.Command, entry.Param);
++}
++
++void GPU3D::RunEntry(u8 command, u32 param) noexcept
++{
++    CmdFIFOEntry entry{};
++    entry.Command = command;
++    entry.Param = param;
+ 
+     //printf("FIFO: processing %02X %08X. Levels: FIFO=%d, PIPE=%d\n", entry.Command, entry.Param, CmdFIFO->Level(), CmdPIPE->Level());
+ 
+@@ -2424,6 +2462,7 @@
+ 
+ void GPU3D::VBlank() noexcept
+ {
++    const bool redraw = SmoothVBlankHook && SmoothVBlankHook(*this,SmoothHookUser);
+     if (GeometryEnabled)
+     {
+         if (RenderingEnabled)
+@@ -2486,6 +2525,11 @@
+ 
+         if (FlushRequest)
+         {
++            if (SmoothSwapHook) SmoothSwapHook(*this,SmoothHookUser);
++            // PokeDaisy: EXPAND's polygon lists swap with these
++            if (WideSwapHook)
++                WideSwapHook(*this, RenderingEnabled, WideHookUser);
++
+             CurRAMBank = CurRAMBank?0:1;
+             CurVertexRAM = &VertexRAM[CurRAMBank ? 6144 : 0];
+             CurPolygonRAM = &PolygonRAM[CurRAMBank ? 2048 : 0];
+@@ -2495,7 +2539,9 @@
+             NumOpaquePolygons = 0;
+ 
+             FlushRequest = 0;
+-        }
++            if (SmoothSceneStartHook) SmoothSceneStartHook(*this,SmoothHookUser);
++        }
++        if (redraw) RenderFrameIdentical = false;
+     }
+ }
+ 
+--- a/src/GPU3D.h
++++ b/src/GPU3D.h
+@@ -316,6 +316,41 @@
+ 
+     u32 FlushRequest = 0;
+     u32 FlushAttributes = 0;
++
++    // PokeDaisy (EXPAND, app/src/main/cpp/nds/pk_nds_wide.cpp): every polygon that passed culling, its vertices as
++    // transformed (before clipping), its facing and type; and the polygon lists' swap at VBlank (flushed: the game
++    // swapped its buffers this frame). Not part of the hardware state.
++public:
++    void (*WideSubmitHook)(GPU3D& gpu, const Vertex* verts, int nverts, bool facingView, int polyType, void* user) = nullptr;
++    void (*WideSwapHook)(GPU3D& gpu, bool rendering, void* user) = nullptr;
++    // A box test that missed the screen, its corners in clip space: the hook maps them into a wider view and returns
++    // true to test them again (games cull their models with box tests: without this, nothing past the edges is drawn).
++    bool (*WideBoxHook)(GPU3D& gpu, Vertex* cube, void* user) = nullptr;
++    void (*SmoothRecordHook)(u8 command, u32 param, void* user) = nullptr;
++    bool (*SmoothVBlankHook)(GPU3D& gpu, void* user) = nullptr;
++    void (*SmoothSwapHook)(GPU3D& gpu, void* user) = nullptr;
++    void (*SmoothSceneStartHook)(GPU3D& gpu, void* user) = nullptr;
++    void (*SmoothBeforeRenderHook)(GPU3D& gpu, void* user) = nullptr;
++    void (*SmoothStateHook)(GPU3D& gpu, bool saving, Polygon* const** list, u32* numPolygons, void* user) = nullptr;
++    void* SmoothHookUser = nullptr;
++    void RunEntry(u8 command, u32 param) noexcept;
++    void UpdateClipMatrixForHook() noexcept { UpdateClipMatrix(); }
++    s32 PkZoom = 0x1000;
++    void* WideHookUser = nullptr;
++    // The clipper the polygons go through (Z, Y, then X planes), for the hook's own copies.
++    int ClipPolygonForHook(Vertex* vertices, int nverts) noexcept;
++};
++
++// PokeDaisy (app/src/main/cpp/nds/pk_nds_wide.cpp): EXPAND on the GPU renderer (unused with BananaDS, which has
++// none; kept so pk_nds_wide.cpp builds unchanged). Not part of the hardware state.
++struct WidePolygonList
++{
++    bool Active = false;
++    Polygon* const* Polygons = nullptr;
++    int NumPolygons = 0;
++    int ViewW = 256, ViewH = 192, OffX = 0, OffY = 0;
++    int Scale = 1;
++    int CropX = 0, CropY = 0, CropW = 0, CropH = 0;
+ };
+ 
+ class Renderer3D
+--- a/src/GPU3D_Soft.cpp
++++ b/src/GPU3D_Soft.cpp
+@@ -89,14 +89,23 @@
+ 
+ void SoftRenderer3D::EnableRenderThread()
+ {
++    // PokeDaisy: not for a frame fast-forward skipped (SkippedFrame): its 2D takes no lines and VCount144 waits for no
++    // render, so the render's 192 line signals and its done would be left for the next frame, which then reads 3D lines
++    // the thread hasn't drawn yet. A restart (a VCOUNT write, the ARM7 waking), a state taken or loaded or the thread
++    // switched on mid-skip all come here; the next frame shown renders whole instead (RenderAnyway).
++    if (Threaded && Sema_RenderStart && SkippedFrame)
++    {
++        RenderAnyway = true;
++        return;
++    }
+     if (Threaded && Sema_RenderStart)
+     {
+         Platform::Semaphore_Post(Sema_RenderStart);
+     }
+ }
+ 
+-SoftRenderer3D::SoftRenderer3D(melonDS::GPU3D& gpu3D, SoftRenderer& parent) noexcept
+-    : Renderer3D(gpu3D), Parent(parent)
++SoftRenderer3D::SoftRenderer3D(melonDS::GPU3D& gpu3D) noexcept
++    : Renderer3D(gpu3D)
+ {
+     Sema_RenderStart = Platform::Semaphore_Create();
+     Sema_RenderDone = Platform::Semaphore_Create();
+@@ -846,7 +855,7 @@
+     s32 x = xstart;
+     Interpolator<0> interpX(xstart, xend+1, wl, wr, polygon->WBuffer);
+ 
+-    if (x < 0) x = 0;
++    if (x < ColumnMin) x = ColumnMin;
+     s32 xlimit;
+ 
+     // for shadow masks: set stencil bits where the depth test fails.
+@@ -856,7 +865,7 @@
+     edge = yedge | 0x1;
+     xlimit = xstart+l_edgelen;
+     if (xlimit > xend+1) xlimit = xend+1;
+-    if (xlimit > 256) xlimit = 256;
++    if (xlimit > ColumnMax) xlimit = ColumnMax;
+ 
+     if (!l_filledge) x = xlimit;
+     else
+@@ -881,10 +890,11 @@
+     }
+ 
+     // part 2: polygon inside
++    if (x < ColumnMin) x = ColumnMin; // PokeDaisy: the columns this renderer draws
+     edge = yedge;
+     xlimit = xend-r_edgelen+1;
+     if (xlimit > xend+1) xlimit = xend+1;
+-    if (xlimit > 256) xlimit = 256;
++    if (xlimit > ColumnMax) xlimit = ColumnMax;
+     if (wireframe && !edge) x = std::max(x, xlimit);
+     else for (; x < xlimit; x++)
+     {
+@@ -909,7 +919,7 @@
+     // part 3: right edge
+     edge = yedge | 0x2;
+     xlimit = xend+1;
+-    if (xlimit > 256) xlimit = 256;
++    if (xlimit > ColumnMax) xlimit = ColumnMax;
+ 
+     if (r_filledge)
+     for (; x < xlimit; x++)
+@@ -1096,7 +1106,7 @@
+     s32 x = xstart;
+     Interpolator<0> interpX(xstart, xend+1, wl, wr, polygon->WBuffer);
+ 
+-    if (x < 0) x = 0;
++    if (x < ColumnMin) x = ColumnMin;
+     s32 xlimit;
+ 
+     s32 xcov = 0;
+@@ -1105,7 +1115,7 @@
+     edge = yedge | 0x1;
+     xlimit = xstart+l_edgelen;
+     if (xlimit > xend+1) xlimit = xend+1;
+-    if (xlimit > 256) xlimit = 256;
++    if (xlimit > ColumnMax) xlimit = ColumnMax;
+     if (l_edgecov & (1<<31))
+     {
+         xcov = (l_edgecov >> 12) & 0x3FF;
+@@ -1203,10 +1213,11 @@
+     }
+ 
+     // part 2: polygon inside
++    if (x < ColumnMin) x = ColumnMin; // PokeDaisy: the columns this renderer draws
+     edge = yedge;
+     xlimit = xend-r_edgelen+1;
+     if (xlimit > xend+1) xlimit = xend+1;
+-    if (xlimit > 256) xlimit = 256;
++    if (xlimit > ColumnMax) xlimit = ColumnMax;
+ 
+     if (wireframe && !edge) x = std::max(x, xlimit);
+     else
+@@ -1294,7 +1305,7 @@
+     // part 3: right edge
+     edge = yedge | 0x2;
+     xlimit = xend+1;
+-    if (xlimit > 256) xlimit = 256;
++    if (xlimit > ColumnMax) xlimit = ColumnMax;
+     if (r_edgecov & (1<<31))
+     {
+         xcov = (r_edgecov >> 12) & 0x3FF;
+@@ -1411,6 +1422,60 @@
+     }
+ }
+ 
++void SoftRenderer3D::SkipScanline(s32 y, int npolys)
++{
++    // PokeDaisy: RenderScanline's walk down each polygon's edges, without drawing (RenderPolygonList's rows above
++    // RowMin): what Render(ShadowMask|Polygon)Scanline change in the renderer and the polygon, nothing else.
++    for (int i = 0; i < npolys; i++)
++    {
++        RendererPolygon* rp = &PolygonList[i];
++        Polygon* polygon = rp->PolyData;
++
++        if (y >= polygon->YTop && (y < polygon->YBottom || (y == polygon->YTop && polygon->YBottom == polygon->YTop)))
++        {
++            PrevIsShadowMask = polygon->IsShadowMask;
++
++            if (polygon->YTop != polygon->YBottom)
++            {
++                if (y >= polygon->Vertices[rp->NextVL]->FinalPosition[1] && rp->CurVL != polygon->VBottom)
++                    SetupPolygonLeftEdge(rp, y);
++                if (y >= polygon->Vertices[rp->NextVR]->FinalPosition[1] && rp->CurVR != polygon->VBottom)
++                    SetupPolygonRightEdge(rp, y);
++            }
++
++            rp->XL = rp->SlopeL.Step();
++            rp->XR = rp->SlopeR.Step();
++        }
++    }
++}
++
++void SoftRenderer3D::RenderPolygonList(melonDS::GPU&, Polygon** polygons, int npolys)
++{
++    // PokeDaisy: RenderPolygons for rows [RowMin, RowMax) (see the header), unthreaded.
++    ClearBuffers();
++
++    int j = 0;
++    for (int i = 0; i < npolys; i++)
++    {
++        if (polygons[i]->Degenerate) continue;
++        SetupPolygon(&PolygonList[j++], polygons[i]);
++    }
++
++    s32 ymin = std::max(0, RowMin), yend = std::min(192, RowMax);
++    for (s32 y = 0; y < yend; y++)
++    {
++        if (y < ymin)
++            SkipScanline(y, j);
++        else
++            RenderScanline(y, j);
++        // a row's final pass reads the row below it: run once that one is drawn
++        if (y > ymin)
++            ScanlineFinalPass(y-1);
++    }
++    if (yend > ymin)
++        ScanlineFinalPass(yend-1);
++}
++
+ u32 SoftRenderer3D::CalculateFogDensity(u32 pixeladdr) const
+ {
+     u32 z = DepthBuffer[pixeladdr];
+@@ -1461,7 +1526,7 @@
+         // edge marking
+         // only applied to topmost pixels
+ 
+-        for (int x = 0; x < 256; x++)
++        for (int x = ColumnMin; x < ColumnMax; x++) // PokeDaisy: was 0 .. 256
+         {
+             u32 pixeladdr = FirstPixelOffset + (y*ScanlineWidth) + x;
+ 
+@@ -1509,7 +1574,7 @@
+         u32 fogB = (GPU3D.RenderFogColor >> 9) & 0x3E; if (fogB) fogB++;
+         u32 fogA = (GPU3D.RenderFogColor >> 16) & 0x1F;
+ 
+-        for (int x = 0; x < 256; x++)
++        for (int x = ColumnMin; x < ColumnMax; x++) // PokeDaisy: was 0 .. 256
+         {
+             u32 pixeladdr = FirstPixelOffset + (y*ScanlineWidth) + x;
+             u32 density, srccolor, srcR, srcG, srcB, srcA;
+@@ -1574,7 +1639,7 @@
+         // edges were flagged and their coverages calculated during rendering
+         // this is where such edge pixels are blended with the pixels underneath
+ 
+-        for (int x = 0; x < 256; x++)
++        for (int x = ColumnMin; x < ColumnMax; x++) // PokeDaisy: was 0 .. 256
+         {
+             u32 pixeladdr = FirstPixelOffset + (y*ScanlineWidth) + x;
+ 
+@@ -1652,15 +1717,20 @@
+     }
+ 
+     // clear the screen
++    // PokeDaisy: only the rows and columns drawn (and one more each way: edge marking reads them)
++    int clearX0 = std::max(0, ColumnMin - 1), clearX1 = std::min(256, ColumnMax + 1);
++    int clearY0 = std::max(0, RowMin - 1), clearY1 = std::min(192, RowMax + 1);
+ 
+     if (GPU3D.RenderDispCnt & (1<<14))
+     {
+         u8 xoff = (GPU3D.RenderClearAttr2 >> 16) & 0xFF;
+         u8 yoff = (GPU3D.RenderClearAttr2 >> 24) & 0xFF;
+-
+-        for (int y = 0; y < ScanlineWidth*192; y+=ScanlineWidth)
+-        {
+-            for (int x = 0; x < 256; x++)
++        yoff += clearY0; // PokeDaisy: the rows and columns this renderer draws
++
++        for (int y = clearY0*ScanlineWidth; y < ScanlineWidth*clearY1; y+=ScanlineWidth)
++        {
++            xoff = ((GPU3D.RenderClearAttr2 >> 16) & 0xFF) + clearX0;
++            for (int x = clearX0; x < clearX1; x++)
+             {
+                 u16 val2 = GPU.ReadVRAMFlat_Texture<u16>(0x40000 + (yoff << 9) + (xoff << 1));
+                 u16 val3 = GPU.ReadVRAMFlat_Texture<u16>(0x60000 + (yoff << 9) + (xoff << 1));
+@@ -1696,9 +1766,9 @@
+ 
+         polyid |= (GPU3D.RenderClearAttr1 & 0x8000);
+ 
+-        for (int y = 0; y < ScanlineWidth*192; y+=ScanlineWidth)
+-        {
+-            for (int x = 0; x < 256; x++)
++        for (int y = clearY0*ScanlineWidth; y < ScanlineWidth*clearY1; y+=ScanlineWidth)
++        {
++            for (int x = clearX0; x < clearX1; x++)
+             {
+                 u32 pixeladdr = FirstPixelOffset + y + x;
+                 ColorBuffer[pixeladdr] = color;
+@@ -1739,22 +1809,44 @@
+ 
+ void SoftRenderer3D::FinishRendering()
+ {
++    if (SkippedFrame) return;   // PokeDaisy: no render was started
+     if (RenderThreadRunning.load(std::memory_order_relaxed) && !GPU3D.AbortFrame)
+         Platform::Semaphore_Wait(Sema_RenderDone);
+ }
+ 
+ void SoftRenderer3D::RenderFrame()
+ {
++    // PokeDaisy: a frame nobody will see (GPU::SkippingFrame) isn't rendered; the next one renders whole whatever
++    // RenderFrameIdentical says (it compares with the frame skipped, not with what's in the buffers). The VRAM dirty
++    // state is left as it is: the next render picks up both frames' changes.
++    SkippedFrame = GPU.SkippingFrame;
++    if (SkippedFrame)
++    {
++        RenderAnyway = true;
++        return;
++    }
+     auto textureDirty = GPU.VRAMDirty_Texture.DeriveState(GPU.VRAMMap_Texture, GPU);
+     auto texPalDirty = GPU.VRAMDirty_TexPal.DeriveState(GPU.VRAMMap_TexPal, GPU);
+ 
+     bool textureChanged = GPU.MakeVRAMFlat_TextureCoherent(textureDirty);
+     bool texPalChanged = GPU.MakeVRAMFlat_TexPalCoherent(texPalDirty);
+ 
+-    FrameIdentical = !(textureChanged || texPalChanged) && GPU3D.RenderFrameIdentical;
++    FrameIdentical = !(textureChanged || texPalChanged) && GPU3D.RenderFrameIdentical && !RenderAnyway;
++    RenderAnyway = false;
+ 
+     if (RenderThreadRunning.load(std::memory_order_relaxed))
+     {
++        // PokeDaisy: the frame before has taken every line it was given by now (its 2D lines are drawn) and waited for its
++        // render; a signal still here came from a render nobody waited for, and would let this frame's 2D read 3D lines the
++        // thread hasn't drawn yet. EnableRenderThread no longer starts one on a skipped frame; this catches any other way.
++        if (!RenderThreadRendering)
++        {
++            int lines = 0, done = 0;
++            while (Platform::Semaphore_TryWait(Sema_ScanlineCount, 0)) lines++;
++            while (Platform::Semaphore_TryWait(Sema_RenderDone, 0)) done++;
++            if (lines || done)
++                Platform::Log(Platform::LogLevel::Warn, "3D: dropped %d stale line and %d done signals\n", lines, done);
++        }
+         // "Render thread, you're up! Get moving."
+         Platform::Semaphore_Post(Sema_RenderStart);
+     }
+@@ -1813,7 +1905,7 @@
+         return ScrolledLine;
+     }
+ 
+-    if (RenderThreadRunning.load(std::memory_order_relaxed))
++    if (!SkippedFrame && RenderThreadRunning.load(std::memory_order_relaxed))
+     {
+         if (line < 192)
+             // We need a scanline, so let's wait for the render thread to finish it.
+--- a/src/GPU3D_Soft.h
++++ b/src/GPU3D_Soft.h
+@@ -31,7 +31,7 @@
+ class SoftRenderer3D : public Renderer3D
+ {
+ public:
+-    SoftRenderer3D(melonDS::GPU3D& gpu3D, SoftRenderer& parent) noexcept;
++    SoftRenderer3D(melonDS::GPU3D& gpu3D) noexcept;
+     ~SoftRenderer3D() override;
+     void Reset() override;
+ 
+@@ -41,6 +41,13 @@
+     void RenderFrame() override;
+     void FinishRendering() override;
+     void RestartFrame() override;
++    // PokeDaisy (EXPAND): draws this list into this renderer's own buffers, now, on the calling thread - for a second,
++    // unthreaded renderer; leaves the VRAM dirty tracking alone (RenderFrame's), so the main renderer keeps it.
++    // Only columns [ColumnMin, ColumnMax) of rows [RowMin, RowMax) are cleared, rasterized and finished (the whole
++    // screen unless set); the rest of the buffer is left as it was.
++    int ColumnMin = 0, ColumnMax = 256, RowMin = 0, RowMax = 192;
++    void RenderPolygonList(melonDS::GPU& gpu, Polygon** polygons, int npolys);
++
+ 
+     u32* GetLine(int line) override;
+ 
+@@ -49,7 +56,7 @@
+     void StopRenderThread();
+ 
+ private:
+-    SoftRenderer& Parent;
++
+ 
+     friend void GPU3D::DoSavestate(Savestate* file) noexcept;
+ 
+@@ -447,6 +454,7 @@
+     RendererPolygon PolygonList[2048];
+     void TextureLookup(u32 texparam, u32 texpal, s16 s, s16 t, u16* color, u8* alpha) const;
+     u32 RenderPixel(const Polygon* polygon, u8 vr, u8 vg, u8 vb, s16 s, s16 t) const;
++    void SkipScanline(s32 y, int npolys); // PokeDaisy: a row above RowMin, its edges stepped only
+     void PlotTranslucentPixel(u32 pixeladdr, u32 color, u32 z, u32 polyattr, u32 shadow);
+     void SetupPolygonLeftEdge(RendererPolygon* rp, s32 y) const;
+     void SetupPolygonRightEdge(RendererPolygon* rp, s32 y) const;
+@@ -491,6 +499,8 @@
+     bool Enabled;
+ 
+     bool FrameIdentical;
++    bool SkippedFrame = false;   // PokeDaisy: this frame's render was skipped (GPU::SkippingFrame)
++    bool RenderAnyway = false;   // ... so the next one can't reuse the buffers
+ 
+     u32 ScrolledLine[256];
+ 
+--- a/src/GPU_Soft.cpp
++++ b/src/GPU_Soft.cpp
+@@ -35,7 +35,7 @@
+ 
+     Rend2D_A = std::make_unique<SoftRenderer2D>(GPU.GPU2D_A, *this);
+     Rend2D_B = std::make_unique<SoftRenderer2D>(GPU.GPU2D_B, *this);
+-    Rend3D = std::make_unique<SoftRenderer3D>(GPU.GPU3D, *this);
++    Rend3D = std::make_unique<SoftRenderer3D>(GPU.GPU3D);
+ }
+ 
+ SoftRenderer::~SoftRenderer()
+--- a/src/NDS.cpp
++++ b/src/NDS.cpp
+@@ -75,7 +75,7 @@
+ //
+ // timings for GBA slot and wifi are set up at runtime
+ 
+-thread_local NDS* NDS::Current = nullptr;
++NDS* NDS::Current = nullptr;
+ 
+ NDS::NDS() noexcept :
+     NDS(
+--- a/src/NDS.h
++++ b/src/NDS.h
+@@ -571,7 +571,10 @@
+     NDS(NDS&&) = delete;
+     NDS& operator=(NDS&&) = delete;
+ 
+-    static thread_local NDS* Current;
++    // PokeDaisy: a plain static, not thread_local. Android before API 29 has no ELF TLS, so thread_local compiles to
++    // __emutls_get_address + pthread_getspecific on every read, and the JIT's slow memory paths read this all the time
++    // (~8% of the emulation thread on the Thor). There is only ever one NDS in the app.
++    static NDS* Current;
+ protected:
+     explicit NDS(NDSArgs&& args, int type, void* userdata) noexcept;
+     virtual u32 GetSavestateConfig();
+--- a/src/SPU.cpp
++++ b/src/SPU.cpp
+@@ -1019,7 +1019,7 @@
+     if (BlipTimer >= 512 * 128)
+         BufferAudio();
+ 
+-    NDS.ScheduleEvent(Event_SPU, true, MixInterval, 0, MixInterval >> 1);
++    NDS.ScheduleEvent(Event_SPU, true, MixInterval << MixShift, 0, (MixInterval << MixShift) >> 1);
+ }
+ 
+ void SPU::BufferAudio()
+--- a/src/SPU.h
++++ b/src/SPU.h
+@@ -255,6 +255,10 @@
+     int ReadOutput(s16* data, int samples);
+     void SetOutputSampleRate(double rate);
+     void SetOutputSkew(double skew);
++    // PokeDaisy: a Mix every MixInterval << MixShift cycles (0: the DS's 32768 Hz). The host sets it for fast-forward's
++    // frames nobody sees (their sound is averaged down anyway): the channels run the same, sampled less often. Takes
++    // effect at the next Mix; MixChannelsFast resyncs its timers to the new step. Not saved.
++    u32 MixShift = 0;
+ 
+     u8 Read8(u32 addr);
+     u16 Read16(u32 addr);

@@ -140,6 +140,9 @@ The app shows every license below in full under Settings > LICENSES.
   branch melonade). DS 60 FPS (shared/src/commonMain/cpp/nds/pk_nds_smooth.cpp)
   is a port of its GPU3D_HalfCamera.cpp's halfway camera, onto PokeDaisy's own
   hooks in melonDS.
+- Switch 2 builds use melonDS NX2 v3.0, GNU GPL 3.0, from
+  https://github.com/Clutch0011/melonDS-NX2 at 5937114958adae02b009a428ff4cbd9cff486325
+  with overlay/third_party/patches/nx2-core.patch and nx2-host.patch.
 - melonDS (third_party/melonds), Copyright (c) melonDS team, GNU GPL 3.0 -
   https://github.com/melonDS-emu/melonDS (source: the submodule's pinned commit,
   with PokeDaisy's changes in third_party/patches/melonds-pokedaisy.patch). Built

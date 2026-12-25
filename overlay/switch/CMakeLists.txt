@@ -28,7 +28,7 @@ target_link_options(pd_sdl INTERFACE "-Wl,-Map=/pd/pd2.map")
 
 # The cores, one object each whose only globals are their renamed entry points (built with this toolchain by their own
 # CMake projects): mGBA's for .gb / .gbc / .gba, and the app's melonDS DS engine for .nds twice: with melonDS's ARM64
-# recompiler on libnx's code memory (switch/melonds) and without it, the fallback the host starts when a start with
+# recompiler using NX2 kaiHEN code memory and without it, the fallback the host starts when a start with
 # the recompiler didn't get going (docs/plans/switch-port.md).
 set(POCKET_STATIC_DS ON CACHE BOOL "" FORCE)
 set(POCKET_STATIC_DS_CORE MELONDS CACHE STRING "" FORCE)

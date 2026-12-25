@@ -13,6 +13,9 @@
 //     over it when it needs one (the app's ONE SCREEN).
 // R2 shows the bottom screen (the touch screen) by itself until it's pressed again, on that canvas too.
 #include "libretro.h"
+#ifdef JIT_ENABLED
+#include <ARMJIT_Global.h>
+#endif
 #include "pd_ds_overlay.h"
 #include "pk_nds_cores.h"
 #include "pk_nds_field.h"
@@ -1343,7 +1346,11 @@ RETRO_API void retro_set_input_poll(retro_input_poll_t cb) { poll_cb = cb; }
 RETRO_API void retro_set_input_state(retro_input_state_t cb) { input_cb = cb; }
 
 RETRO_API void retro_init(void) {}
-RETRO_API void retro_deinit(void) {}
+RETRO_API void retro_deinit(void) {
+#ifdef JIT_ENABLED
+    melonDS::ARMJIT_Global::ShutdownCodeMem();
+#endif
+}
 
 RETRO_API unsigned retro_api_version(void) { return RETRO_API_VERSION; }
 
@@ -1611,7 +1618,13 @@ RETRO_API void retro_run(void)
     audio8+=Ms8(draw8-end8).count();
     compose8+=Ms8(finish8-draw8).count();
     if(++count8==300) {
-      fprintf(stderr,"R15: ms/frame input+overlay %.2f, emulation %.2f, audio %.2f, composition %.2f, wide %d, requested scale %d\n",
+#ifdef JIT_ENABLED
+      const auto jitStats = melonDS::ARMJIT_Global::TakeCodeMemStats();
+      fprintf(stderr,"NX2 3.0: JIT requests %llu, bytes %llu, ticks %llu, failures %u\n",
+              (unsigned long long)jitStats.Requests, (unsigned long long)jitStats.Bytes,
+              (unsigned long long)jitStats.Ticks, (unsigned)jitStats.Failures);
+#endif
+      fprintf(stderr,"NX2 3.0: ms/frame input+overlay %.2f, emulation %.2f, audio %.2f, composition %.2f, wide %d, requested scale %d\n",
         pre8/count8,emu8/count8,audio8/count8,compose8/count8,(int)wantWide,wantRes+1);
       count8=0; pre8=emu8=audio8=compose8=0;
     }

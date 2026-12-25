@@ -1,8 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 project(pokedaisy_ds_libretro LANGUAGES C CXX)
 
-# The Windows DS core: the app's own melonDS engine (pk_nds.cpp) behind libretro (pd_ds_core.cpp). Built with the same
-# melonDS and the same patch as the Android app and native-capture/nds_dump.
+# Build the NX2 core behind the PokeDaisy libretro interface.
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE)
@@ -40,33 +39,21 @@ if(NOT PD_DS_JIT)
     set(ENABLE_JIT OFF CACHE BOOL "" FORCE)
 endif()
 include("${ROOT}/third_party/patches/apply_melonds_patch.cmake")
+# Use NX2's core and kaiHEN JIT, without its standalone frontend.
+set(BUILD_SWITCH2 OFF CACHE BOOL "" FORCE)
+set(BUILD_QT_SDL OFF CACHE BOOL "" FORCE)
 add_subdirectory("${MELONDS_DIR}" melonds EXCLUDE_FROM_ALL)
 # melonDS's GL sources include "frontend/glad/glad.h" relative to src/ (its Qt frontend normally sets this up): with no
 # frontend here, core gets the path and the header itself.
 target_include_directories(core PUBLIC "${MELONDS_DIR}/src")
 target_compile_definitions(core PUBLIC MELONDS_GL_HEADER=\"frontend/glad/glad.h\")
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
-if(NINTENDO_SWITCH AND TARGET core)
-    # melonDS's ARM64 recompiler on libnx (docs/plans/switch-port.md): its global code memory replaced by
-    # switch/melonds/ARMJIT_Global.cpp, and two of its sources built from checked copies (switch/melonds/melonds_switch.py),
-    # the submodule untouched. Without the recompiler (PD_DS_JIT OFF) none of these files is built.
-    get_target_property(PD_MDS_SRC core SOURCES)
-    if(PD_MDS_SRC MATCHES "ARMJIT_Global\\.cpp")
-        set(PD_MDS_SWITCH ${CMAKE_CURRENT_BINARY_DIR}/melonds-switch)
-        execute_process(COMMAND ${Python3_EXECUTABLE} ${ROOT}/switch/melonds/melonds_switch.py ${MELONDS_DIR}/src ${PD_MDS_SWITCH}
-            RESULT_VARIABLE PD_MDS_FIX)
-        if(NOT PD_MDS_FIX EQUAL 0)
-            message(FATAL_ERROR "switch/melonds/melonds_switch.py failed")
-        endif()
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${ROOT}/switch/melonds/melonds_switch.py
-            ${MELONDS_DIR}/src/ARMJIT_Memory.cpp ${MELONDS_DIR}/src/ARMJIT_A64/ARMJIT_Compiler.cpp)
-        list(TRANSFORM PD_MDS_SRC REPLACE "^ARMJIT_Global\\.cpp$" "${ROOT}/switch/melonds/ARMJIT_Global.cpp")
-        list(TRANSFORM PD_MDS_SRC REPLACE "^ARMJIT_Memory\\.cpp$" "${PD_MDS_SWITCH}/ARMJIT_Memory.cpp")
-        list(TRANSFORM PD_MDS_SRC REPLACE "^ARMJIT_A64/ARMJIT_Compiler\\.cpp$" "${PD_MDS_SWITCH}/ARMJIT_A64/ARMJIT_Compiler.cpp")
-        set_target_properties(core PROPERTIES SOURCES "${PD_MDS_SRC}")
-        # The copies include their neighbours by relative paths: melonDS's own folders are searched too.
-        target_include_directories(core PRIVATE ${MELONDS_DIR}/src ${MELONDS_DIR}/src/ARMJIT_A64)
-    endif()
+if(NINTENDO_SWITCH)
+    target_include_directories(core PRIVATE "${MELONDS_DIR}/src/frontend/switch2/compat")
+    set_source_files_properties("${MELONDS_DIR}/src/frontend/glad/glad.c" PROPERTIES
+        INCLUDE_DIRECTORIES "${MELONDS_DIR}/src/frontend/switch2/compat")
+    # Use the newer renderer API for the EXPAND helper only.
+    set_source_files_properties("${APP}/pk_nds_wide.cpp" PROPERTIES COMPILE_DEFINITIONS PK_NDS_BANANADS)
 endif()
 
 if(MINGW)
