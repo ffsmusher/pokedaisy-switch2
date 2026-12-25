@@ -153,6 +153,7 @@ struct Wide {
     NDS* nds = nullptr;
     bool on = false;
     Slice slices[15];     // (sy + 1) * 5 + sx + 2; 7, the screen itself, unused. sx in [-2, 2]: two screens each side
+    unsigned activeMask = 0;
     Drawer drawers[HELPERS + 1]; // last drawer reserved for the waiting emulation thread
     Pool pool;
     // pk_nds_wide_hires: the margins at a renderer's scale (BananaDS: Gengis) - the slices also drawn by [hiDraw], the
@@ -612,13 +613,25 @@ void onSubmit(GPU3D& g, const Vertex* in, int nverts, bool facingview, int polyt
     // The slice left of the screen is clip-space x in [-3w, -w]: moved by +2w it's what [-w, w] was. Moved by a little
     // less (OVERLAP pixels: 2w * (256 - OVERLAP) / 256), the slice's own edge sits inside the screen. Above / below
     // the same in y (clip-space y runs up the screen).
+    if (!wide.activeMask) return;
+    // A 5 x 3 grid, in the same order as wide.slices. Reject whole bands
+    // before copying vertices. A polygon crossing the eye needs full clipping.
+    constexpr unsigned left = 0x03u * 0x421u, right = 0x18u * 0x421u;
+    constexpr unsigned above = 0x1fu, below = 0x1fu << 10;
+    unsigned reject = left | right | above | below;
     s64 shiftX[10], shiftY[10];
     for (int i = 0; i < nverts; i++) {
         shiftX[i] = (s64) in[i].Position[3] * (W3D - OVERLAP) / (W3D / 2);
         shiftY[i] = (s64) in[i].Position[3] * (H3D - OVERLAP) / (H3D / 2);
+        const s64 w = in[i].Position[3], x = in[i].Position[0], y = in[i].Position[1];
+        if (w <= 0) reject = 0;
+        if (x + shiftX[i] <= w) reject &= ~left;
+        if (x - shiftX[i] >= -w) reject &= ~right;
+        if (y - shiftY[i] >= -w) reject &= ~above;
+        if (y + shiftY[i] <= w) reject &= ~below;
     }
-    for (Slice& s : wide.slices) {
-        if (!s.active) continue;
+    for (unsigned mask = wide.activeMask & ~reject; mask; mask &= mask - 1) {
+        Slice& s = wide.slices[__builtin_ctz(mask)];
         Vertex cv[10];
         bool fits = true;
         // Wholly past one of the slice's sides (every vertex in front of the eye): nothing to clip.
@@ -1258,6 +1271,28 @@ inline u32 marginPixel(int x, int y)
     return at(sx, sy, x, y);
 }
 
+// Flat field rows have no 2D overlay. Resolve image bounds once per
+// span and keep edge/corner sampling and effects on the general path.
+static void fieldSpan(u32* row, int y, int sx, int first, int end, u32 empty)
+{
+    if (first >= end) return;
+    const auto& im = sliceAt(sx, 0).image;
+    int lo = std::max(first, im.x0), hi = std::min(end, im.x1);
+    if (!im.valid || y < im.y0 || y >= im.y1 || lo >= hi) {
+        std::fill(row + first, row + end, empty);
+        return;
+    }
+    std::fill(row + first, row + lo, empty);
+    const u32* src = im.px.data() + (y * W3D + lo - sx * (W3D - OVERLAP));
+    const bool blend = (compose.blendCnt & 0x2000) != 0;
+    for (int x = lo; x < hi; ++x) {
+        const u32 c = *src++;
+        if (c == NONE || !(c >> 24)) row[x] = empty;
+        else row[x] = compose.finish(blend ? blend5(c, compose.backdrop) : c);
+    }
+    std::fill(row + hi, row + end, empty);
+}
+
 // The rectangle slice (sx, sy) draws, in the screen's pixels: the margin the window needs on its side(s), SPARE more,
 // and its overlap with the screen. A slice two screens out covers the second ring: its image reaches from two screens
 // less the overlap to the same three screens in (one screen further than the first ring's, less the overlap again).
@@ -1505,12 +1540,14 @@ static void applyNeed()
 {
     if (wide.gpu) updateCrop();
     if (!wide.on) return;
+    wide.activeMask = 0;
     for (Slice& s : wide.slices) {
         // A slice out on the second ring draws only once the window needs past the first ring's screen.
         bool x = s.sx < 0 ? wide.needL > (-s.sx - 1) * (W3D - OVERLAP) :
                  s.sx > 0 ? wide.needR > (s.sx - 1) * (W3D - OVERLAP) : true;
         bool y = s.sy < 0 ? wide.needT > 0 : s.sy > 0 ? wide.needB > 0 : true;
         s.active = (s.sx || s.sy) && x && y && !wide.gpu;
+        if (s.active) wide.activeMask |= 1u << (&s - wide.slices);
         if (s.active && s.verts[0].empty()) {
             for (int b = 0; b < 2; b++) {
                 s.verts[b].resize(MAX_VERTS);
@@ -1621,9 +1658,22 @@ uint16_t marginBgPixel(NDS* nds, const Shown2D& u, int bx, int by);
 
 } // namespace
 
+// Subset of the host's emulation time, including the margins and job dispatch.
+static u64 wideFrameTicks;
+static unsigned wideFrames;
+void pd_nx2_wide_report()
+{
+    if (wideFrames)
+        fprintf(stderr, "NX2: widescreen frame work %.3f ms over %u frames, margins L/R/T/B %d/%d/%d/%d\n",
+                (double)armTicksToNs(wideFrameTicks) / 1e6 / wideFrames, wideFrames,
+                wide.needL, wide.needR, wide.needT, wide.needB);
+    wideFrameTicks = wideFrames = 0;
+}
+
 bool pk_nds_wide_frame(NDS* nds, const uint32_t* top, bool draw, bool margins, bool drawNext, bool battle)
 {
     if (!wide.on || nds != wide.nds || !top) return false;
+    const auto wideStart = armGetSystemTick();
     // GPU mode's plan instead of the margins' colours: for the GL compositor, or the hires slices' (pk_nds_wide_hires)
     const bool planning = wide.gpu || wide.planOnly;
     waitSlices();
@@ -1634,7 +1684,7 @@ bool pk_nds_wide_frame(NDS* nds, const uint32_t* top, bool draw, bool margins, b
     bool threeDOnTop = margins && aOnTop;
     // The ground's edge colours for the next frame's unbound ground: from a field frame with no fade (the master
     // brightness's mode and factor), else kept; none off the field.
-    if (!threeDOnTop) wide.fillReady = false;
+    if (!groundFill || !threeDOnTop) wide.fillReady = false;
     else if (draw) {
         u16 mb = masterBrightnessA(nds->GPU);
         if (!((mb >> 14) & 3) || !(mb & 31)) takeFill(top);
@@ -1910,6 +1960,9 @@ bool pk_nds_wide_frame(NDS* nds, const uint32_t* top, bool draw, bool margins, b
         wide.cx1 = W3D + wide.needR;
         wide.cy0 = -wide.needT;
         wide.cy1 = H3D + wide.needB;
+        const bool simpleField = threeDOnTop && !planning && !compose.count &&
+                                 !compose.weather && !compose.fx;
+        const u32 empty = compose.finish(compose.backdrop);
         for (int y = wide.cy0; y < wide.cy1; y++) {
             u32* row = &wide.out[(size_t) (y + MY) * OW + MX];   // row[x], x from -MX
             if (y >= 0 && y < H3D && !planning) {
@@ -1998,6 +2051,14 @@ bool pk_nds_wide_frame(NDS* nds, const uint32_t* top, bool draw, bool margins, b
                 }
                 row[x] = threeDOnTop ? composed(compose, x, y, marginPixel(x, y)) : color(off);
             };
+            if (simpleField && y >= SPARE && y < H3D - SPARE && !blackL[y] && !blackR[y]) {
+                constexpr int span = W3D - OVERLAP;
+                fieldSpan(row, y, -2, wide.cx0, -span, empty);
+                fieldSpan(row, y, -1, std::max(wide.cx0, -span), 0, empty);
+                fieldSpan(row, y, 1, W3D, std::min(wide.cx1, W3D + span), empty);
+                fieldSpan(row, y, 2, W3D + span, wide.cx1, empty);
+                continue;
+            }
             for (int x = wide.cx0; x < 0; x++) margin(x);
             if (y < 0 || y >= H3D)
                 for (int x = 0; x < W3D; x++) margin(x);
@@ -2074,6 +2135,8 @@ bool pk_nds_wide_frame(NDS* nds, const uint32_t* top, bool draw, bool margins, b
         if (drawNext && s.active) wide.pool.jobs.push_back(&s);
     }
     drawSlices();
+    wideFrameTicks += armGetSystemTick() - wideStart;
+    ++wideFrames;
     return draw;
 }
 

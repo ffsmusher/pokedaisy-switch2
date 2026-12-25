@@ -48,6 +48,7 @@ bool overlay_two_screen_app();
 #include <vector>
 
 extern bool pd_nx2_gpu_active();
+extern void pd_nx2_wide_report();
 namespace {
 
 retro_environment_t env_cb;
@@ -572,12 +573,24 @@ void fill_rect(std::vector<uint32_t>& pixels, int w, int h, int x, int y, int rw
 void blit_nearest(uint32_t* dst, int dstW, int x0, int y0, int dw, int dh, const uint32_t* src, int sw, int sh)
 {
     if (!src || dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return;
+    // The screen and its inset use the same horizontal mapping on every row.
+    static std::vector<int> columns;
+    static int sourceWidth = 0;
+    if (sw != dw && (sourceWidth != sw || (int)columns.size() != dw)) {
+        columns.resize(dw);
+        sourceWidth = sw;
+        for (int x = 0; x < dw; ++x)
+            columns[x] = std::min(sw - 1, (x * sw + sw / 2) / dw);
+    }
+    int last = -1;
     for (int dy = 0; dy < dh; ++dy) {
         const int sy = std::min(sh - 1, (dy * sh + sh / 2) / dh);
-        for (int dx = 0; dx < dw; ++dx) {
-            const int sx = std::min(sw - 1, (dx * sw + sw / 2) / dw);
-            dst[(size_t) (y0 + dy) * dstW + x0 + dx] = xrgb(src[(size_t) sy * sw + sx]);
-        }
+        auto* row = dst + (size_t)(y0 + dy) * dstW + x0;
+        const auto* from = src + (size_t)sy * sw;
+        if (last == sy) std::copy_n(row - dstW, dw, row);
+        else if (sw == dw) std::transform(from, from + dw, row, xrgb);
+        else for (int x = 0; x < dw; ++x) row[x] = xrgb(from[columns[x]]);
+        last = sy;
     }
 }
 
@@ -854,7 +867,7 @@ void compose()
             scratch.resize(canvas.size());
             if (pk_ndsm_wide_draw(scratch.data(), -layout.x + lookOffX, -layout.y + lookOffY, layout.w, layout.h) &&
                 has_picture(scratch)) {
-                canvas = scratch;
+                canvas.swap(scratch);
                 wide = true;
             }
         } else if (hold_wide(scene, battle)) {
@@ -863,7 +876,7 @@ void compose()
             scratch.resize(canvas.size());
             if (pk_ndsm_wide_draw(scratch.data(), -layout.x + lookOffX, -layout.y + lookOffY, layout.w, layout.h) &&
                 has_picture(scratch)) {
-                canvas = scratch;
+                canvas.swap(scratch);
                 wide = true;
             }
         }
@@ -1626,6 +1639,7 @@ RETRO_API void retro_run(void)
     audio8+=Ms8(draw8-end8).count();
     compose8+=Ms8(finish8-draw8).count();
     if(++count8==300) {
+      pd_nx2_wide_report();
 #ifdef JIT_ENABLED
       const auto jitStats = melonDS::ARMJIT_Global::TakeCodeMemStats();
       fprintf(stderr,"NX2 3.0: JIT requests %llu, bytes %llu, ticks %llu, failures %u\n",
