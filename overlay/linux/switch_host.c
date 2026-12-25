@@ -311,6 +311,11 @@ enum pd_switch_ds_mode pd_switch_ds_mode(const char *dataDir) {
   padConfigureInput(1, HidNpadStyleSet_NpadStandard);
   padInitializeDefault(&pad);
   padUpdate(&pad);
+  // Per-launch opt-in. Higher DS resolutions already request accelerated 3D.
+  if ((padGetButtons(&pad) & (HidNpadButton_R | HidNpadButton_L)) == HidNpadButton_R)
+    setenv("PD_NX2_GPU", "1", 1);
+  else
+    unsetenv("PD_NX2_GPU");
   if (padGetButtons(&pad) & HidNpadButton_L) {
     fprintf(stderr, "DS: L held, without the recompiler this time\n");
     dsMarker[0] = 0;

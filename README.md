@@ -52,6 +52,12 @@ Use original English releases of Red, Blue, Yellow, Gold, Silver, Crystal, Ruby 
 
 Options include wild encounters, trainers, levels, starters, base stats and abilities where available. This native port implements a subset of the desktop options. Seeds can produce different results on Windows.
 
+## Experimental DS graphics on Switch 2
+
+With DS Resolution set to Original, hold R while opening a DS game to try native-resolution GPU 3D through OpenGL on OunceVK. Launch without R to compare software 3D. Hold L for the interpreter. Higher resolutions already request GPU rendering. A failed GPU setup falls back to software.
+
+Check `DATA/host.log` for `DS RESOLUTION: the 3D is on the GPU at 1x` to confirm startup. The OunceVK timing line alone also appears in software mode. The JIT checks addresses before reading main RAM directly. Fault-based FastMem remains disabled.
+
 ## Compatibility
 
 - Game Boy, Game Boy Color and Game Boy Advance use mGBA.

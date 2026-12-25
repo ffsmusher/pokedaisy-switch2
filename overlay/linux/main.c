@@ -2903,11 +2903,11 @@ static SDL_Texture *ds_display_texture(void) {
 // Never overwrite a texture still holding the previous frame. Retain the
 // original full-size texture for larger layouts and allocation/upload failures.
 static int ds_upload(const SDL_Rect *r,const void *pixels,int pitch,bool packed) {
-  if(packed && r->w<=512 && r->h<=384 && !dsSmallFailed) {
+  if(packed && r->w<=768 && r->h<=384 && !dsSmallFailed) {
     const int slot=dsActive && dsActive==dsSmall[0] ? 1 : 0;
     if(!dsSmall[slot]) {
       dsSmall[slot]=SDL_CreateTexture(renderer,SDL_PIXELFORMAT_RGB888,
-                                     SDL_TEXTUREACCESS_STREAMING,512,384);
+                                     SDL_TEXTUREACCESS_STREAMING,768,384);
       if(dsSmall[slot]) {
         SDL_SetTextureBlendMode(dsSmall[slot],SDL_BLENDMODE_NONE);
         texture_nearest(dsSmall[slot]);

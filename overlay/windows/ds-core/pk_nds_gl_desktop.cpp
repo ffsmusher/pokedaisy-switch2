@@ -816,9 +816,10 @@ inline uint32_t argb(uint32_t rgba) { return 0xFF000000u | ((rgba & 0xFFu) << 16
 
 int pk_nds_gl_set_scale(NDS* nds, int scale)
 {
+    const bool nativeGpu = scale == 0;
     scale = std::clamp(scale, 1, 8);
     if (!nds) return 1;
-    if (scale < 2) {
+    if (scale < 2 && !nativeGpu) {
         if (gl.renderer) {
             make_current();
             nds->GPU.SetRenderer3D(std::make_unique<SoftRenderer>());
@@ -862,6 +863,7 @@ int pk_nds_gl_set_scale(NDS* nds, int scale)
     return scale;
 }
 
+bool pd_nx2_gpu_active() { return gl.renderer != nullptr; }
 int pk_nds_gl_scale() { return gl.renderer ? gl.scale : 1; }
 
 int pk_nds_gl_supported()

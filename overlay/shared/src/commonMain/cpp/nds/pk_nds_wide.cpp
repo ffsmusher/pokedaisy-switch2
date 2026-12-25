@@ -152,7 +152,7 @@ struct Wide {
     NDS* nds = nullptr;
     bool on = false;
     Slice slices[15];     // (sy + 1) * 5 + sx + 2; 7, the screen itself, unused. sx in [-2, 2]: two screens each side
-    Drawer drawers[HELPERS];
+    Drawer drawers[HELPERS + 1]; // last drawer reserved for the waiting emulation thread
     Pool pool;
     // pk_nds_wide_hires: the margins at a renderer's scale (BananaDS: Gengis) - the slices also drawn by [hiDraw], the
     // margins composed as a plan (GPU mode's) for the caller to put the hires 3D into
@@ -1342,7 +1342,11 @@ void drawSlices()
     if (p.jobs.empty() || p.threads.empty()) return;
     for (Slice* s : p.jobs) sliceRect(s->sx, s->sy, &s->x0, &s->x1, &s->y0, &s->y1);
     std::stable_sort(p.jobs.begin(), p.jobs.end(), [](Slice* a, Slice* b) {
-        return (a->x1 - a->x0) * (a->y1 - a->y0) > (b->x1 - b->x0) * (b->y1 - b->y0);
+        auto cost = [](const Slice* s) {
+            const int polygons = s->drawMid ? s->midRenderNum : s->renderNum;
+            return (s->x1 - s->x0) * (s->y1 - s->y0) + 16 * polygons;
+        };
+        return cost(a) > cost(b);
     });
     p.next = 0;
     {
@@ -1363,6 +1367,13 @@ void waitSlices()
     std::unique_lock<std::mutex> l(p.lock);
     if (p.busy) {
         const auto tick = armGetSystemTick();
+        // Claim outstanding slices before sleeping. Jobs stay immutable until
+        // this barrier returns and each drawer owns its renderer and scratch.
+        if (p.next.load() < (int)p.jobs.size()) {
+            l.unlock();
+            takeJobs(wide.drawers[HELPERS]);
+            l.lock();
+        }
         p.done.wait(l, [&] { return p.busy == 0; });
         pd_wide_wait(armGetSystemTick()-tick);
     }

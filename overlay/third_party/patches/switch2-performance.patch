@@ -708,7 +708,34 @@
          NDS::Current->ARM7Write32(addr, val);
      else if (std::is_same<T, u16>::value)
          NDS::Current->ARM7Write16(addr, val);
-@@ -182,4 +213,33 @@
+@@ -177,10 +208,61 @@
+         NDS::Current->ARM7Write8(addr, val);
+ }
+
++#ifdef __SWITCH2__
++// Keep the dispatch stack frame for a cached successor. Always recheck
++// the live entry: no code pointers survive invalidation or cache resets.
++extern "C" JitBlockEntry pd_chain_block(ARM* cpu) noexcept
++{
++    auto& machine = cpu->NDS;
++    const u32 num = cpu->Num;
++    auto& time = num ? machine.ARM7Timestamp : machine.ARM9Timestamp;
++    const auto target = num ? machine.ARM7Target : machine.ARM9Target;
++    const auto next = time + cpu->Cycles;
++    if (cpu->StopExecution || next >= target) return nullptr;
++    const u32 pc = cpu->R[15] - ((cpu->CPSR & 0x20) ? 2 : 4);
++    const u32 offset = pc - cpu->FastBlockLookupStart;
++    if (offset >= cpu->FastBlockLookupSize || !cpu->FastBlockLookup) return nullptr;
++    auto block = machine.JIT.LookUpBlock(num, cpu->FastBlockLookup, offset, pc);
++    if (!block) return nullptr;
++    time = next;
++    cpu->Cycles = 0;
++    return block;
++}
++#endif
++
+ template <bool Write, int ConsoleType>
+ void SlowBlockTransfer9(u32 addr, u64* data, u32 num, ARMv5* cpu)
  {
      addr &= ~0x3;
 +    // ARM9 LDM/STM. A single 4 KiB page cannot cross a DTCM mapping
@@ -742,7 +769,32 @@
 +    }
      for (u32 i = 0; i < num; i++)
      {
-@@ -1068,14 +1128,6 @@
+         if (Write)
+@@ -195,6 +277,23 @@
+ void SlowBlockTransfer7(u32 addr, u64* data, u32 num)
+ {
+     addr &= ~0x3;
++    // ARM7 main RAM loads only. Mirrors, IO and invalidating writes
++    // stay on the original handler when a transfer could cross a page.
++    if constexpr (!Write && ConsoleType == 0)
++    {
++        if ((addr >> 24) == 2 && num <= (4096 - (addr & 4095)) / 4)
++        {
++            auto& machine = *NDS::Current;
++            const auto* ptr = machine.MainRAM + (addr & machine.MainRAMMask);
++            for (u32 j = 0; j < num; ++j)
++            {
++                u32 word;
++                std::memcpy(&word, ptr + j * 4, sizeof(word));
++                data[j] = word;
++            }
++            return;
++        }
++    }
+     for (u32 i = 0; i < num; i++)
+     {
+         if (Write)
+@@ -1068,14 +1167,6 @@
      }
  }
  
@@ -757,6 +809,24 @@
  void ARMJIT::blockSanityCheck(u32 num, u32 blockAddr, JitBlockEntry entry) noexcept
  {
      u32 localAddr = LocaliseCodeAddress(num, blockAddr);
+--- a/src/ARMJIT_A64/ARMJIT_Linkage.S
++++ b/src/ARMJIT_A64/ARMJIT_Linkage.S
+@@ -58,6 +58,15 @@
+     str RCycles, [RCPU, ARM_Cycles_offset]
+     str RCPSR, [RCPU, ARM_CPSR_offset]
+
++#ifdef __SWITCH2__
++    // x27-x29 are callee-saved. Preserve CPSR and CPU across the lookup.
++    mov x0, RCPU
++    bl pd_chain_block
++    cbz x0, 1f
++    mov RCycles, wzr
++    br x0
++1:
++#endif
+     ldp x29, x30, [sp, #80]
+     ldp x27, x28, [sp, #64]
+     ldp x25, x26, [sp, #48]
 --- a/src/NDS.cpp
 +++ b/src/NDS.cpp
 @@ -17,6 +17,7 @@
@@ -947,3 +1017,60 @@
  
  void ARM64XEmitter::ReserveCodeSpace(u32 bytes)
  {
+--- a/src/ARMJIT_A64/ARMJIT_LoadStore.cpp
++++ b/src/ARMJIT_A64/ARMJIT_LoadStore.cpp
+@@ -230,4 +230,47 @@
+             func = NDS.JIT.Memory.GetFuncForAddr(CurCPU, staticAddress, flags & memop_Store, size);
+
++#ifdef __SWITCH2__
++        // kaiHEN has no guest memory fault forwarding. Specialize observed
++        // DS RAM reads, testing the live address before touching host RAM.
++        // W0 remains intact on every miss. Never bypass a write or an IO read.
++        const bool ramRead = !addrIsStatic && !(flags & memop_Store) &&
++            NDS.ConsoleType == 0 && NDS.MainRAMMask == 0x3FFFFF &&
++            expectedTarget == ARMJIT_Memory::memregion_MainRAM;
++        FixupBranch ramDone{};
++        if (ramRead)
++        {
++            LSR(W1, W0, 24);
++            EORI2R(W1, W1, 2);
++            FixupBranch other = CBNZ(W1);
++            FixupBranch itcm{}, dtcm{};
++            if (Num == 0)
++            {
++                // Conservatively defer if ITCM could reach 0x02000000.
++                LDR(INDEX_UNSIGNED, W1, RCPU, offsetof(ARMv5, ITCMSize));
++                LSR(W1, W1, 25);
++                itcm = CBNZ(W1);
++                LDR(INDEX_UNSIGNED, W1, RCPU, offsetof(ARMv5, DTCMMask));
++                LDR(INDEX_UNSIGNED, W2, RCPU, offsetof(ARMv5, DTCMBase));
++                AND(W1, W0, W1);
++                EOR(W1, W1, W2);
++                dtcm = CBZ(W1);
++            }
++            ANDI2R(W1, W0, addressMask & 0x3FFFFF);
++            MOVP2R(X2, NDS.MainRAM);
++            LDRGeneric(size, flags & memop_SignExtend, rdMapped, X2, X1);
++            if (size == 32)
++            {
++                UBFIZ(W0, W0, 3, 2);
++                RORV(rdMapped, rdMapped, W0);
++            }
++            ramDone = B();
++            SetJumpTarget(other);
++            if (Num == 0)
++            {
++                SetJumpTarget(itcm);
++                SetJumpTarget(dtcm);
++            }
++        }
++#endif
+         PushRegs(false, false);
+
+@@ -330,3 +373,6 @@
+             }
+         }
++#ifdef __SWITCH2__
++        if (ramRead) SetJumpTarget(ramDone);
++#endif
+     }

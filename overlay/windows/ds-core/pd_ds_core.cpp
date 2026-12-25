@@ -36,6 +36,7 @@ bool overlay_two_screen_app();
 #include "pd_ds_steady.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1410,7 +1411,10 @@ RETRO_API void retro_run(void)
     const int wantRes = overlay_ds_resolution();
     if (wantRes != resSetting) {
         resSetting = wantRes;
-        pk_ndsm_set_scale(wantRes + 1);
+        // Zero is an explicit request for the 1x GPU path. One still forces software.
+        const bool nativeGpu = wantRes == 0 && std::getenv("PD_NX2_GPU");
+        if (nativeGpu) fprintf(stderr, "NX2: native DS GPU requested via OunceVK GL\n");
+        pk_ndsm_set_scale(nativeGpu ? 0 : wantRes + 1);
     }
     // Dual-screen Linux / desktop host poll (before compose_layout so top screen stays top-only immediately).
     {
