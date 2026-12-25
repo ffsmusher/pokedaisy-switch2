@@ -13,6 +13,9 @@
 
 #include <algorithm>
 #include <atomic>
+#ifdef __aarch64__
+#include <arm_neon.h>
+#endif
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -146,6 +149,9 @@ struct Pool {
     std::atomic<int> busy {0};
     std::vector<Slice*> jobs;
     std::atomic<int> next {0};
+    void (*rows)(void*, int) = nullptr;
+    void* context = nullptr;
+    int rowEnd = 0;
     bool pending = false;   // handed out, not waited for yet
 };
 
@@ -154,6 +160,9 @@ struct Wide {
     bool on = false;
     Slice slices[15];     // (sy + 1) * 5 + sx + 2; 7, the screen itself, unused. sx in [-2, 2]: two screens each side
     unsigned activeMask = 0;
+    bool plainRow[H3D] = {};
+    int prevLeft = 0, prevRight = 0;
+    u32 prevBackdrop = 0, prevBrightness = 0, prevBlend = 0;
     Drawer drawers[HELPERS + 1]; // last drawer reserved for the waiting emulation thread
     Pool pool;
     // pk_nds_wide_hires: the margins at a renderer's scale (BananaDS: Gengis) - the slices also drawn by [hiDraw], the
@@ -1273,7 +1282,7 @@ inline u32 marginPixel(int x, int y)
 
 // Flat field rows have no 2D overlay. Resolve image bounds once per
 // span and keep edge/corner sampling and effects on the general path.
-static void fieldSpan(u32* row, int y, int sx, int first, int end, u32 empty)
+static void fieldSpan(u32* row, int y, int sx, int first, int end, u32 empty, bool reuse = false)
 {
     if (first >= end) return;
     const auto& im = sliceAt(sx, 0).image;
@@ -1282,10 +1291,38 @@ static void fieldSpan(u32* row, int y, int sx, int first, int end, u32 empty)
         std::fill(row + first, row + end, empty);
         return;
     }
+    const int offset = y * W3D + lo - sx * (W3D - OVERLAP);
+    const u32* src = im.px.data() + offset;
+    // The previous slice is still in shown until the swap below. Compare
+    // the exact source span only when both frames fully cover it.
+    if (reuse && first == lo && end == hi) {
+        const auto& prev = sliceAt(sx, 0).shown;
+        if (prev.valid && y >= prev.y0 && y < prev.y1 && lo >= prev.x0 && hi <= prev.x1 &&
+            !std::memcmp(src, prev.px.data() + offset, (hi - lo) * sizeof(u32))) return;
+    }
     std::fill(row + first, row + lo, empty);
-    const u32* src = im.px.data() + (y * W3D + lo - sx * (W3D - OVERLAP));
     const bool blend = (compose.blendCnt & 0x2000) != 0;
-    for (int x = lo; x < hi; ++x) {
+    int x = lo;
+#ifdef __aarch64__
+    // Lookup all three 6-bit channels in the same brightness table used by
+    // finish(). Keep partial-alpha blending on the exact scalar path.
+    if (hi - x >= 16) {
+        const uint8x16x4_t lut = vld1q_u8_x4(compose.bright);
+        for (; x + 4 <= hi; x += 4, src += 4) {
+            const auto pixels = vld1q_u32(src);
+            const auto alpha = vshrq_n_u32(pixels, 24);
+            const auto clear = vorrq_u32(vceqq_u32(alpha, vdupq_n_u32(0)),
+                                         vceqq_u32(pixels, vdupq_n_u32(NONE)));
+            if (blend && vminvq_u32(vorrq_u32(clear, vceqq_u32(alpha, vdupq_n_u32(31)))) == 0)
+                break;
+            const auto channels = vandq_u8(vreinterpretq_u8_u32(pixels), vdupq_n_u8(63));
+            const auto rgb = vreinterpretq_u32_u8(vqtbl4q_u8(lut, channels));
+            vst1q_u32(row + x, vbslq_u32(clear, vdupq_n_u32(empty),
+                                         vorrq_u32(rgb, vdupq_n_u32(0xff000000u))));
+        }
+    }
+#endif
+    for (; x < hi; ++x) {
         const u32 c = *src++;
         if (c == NONE || !(c >> 24)) row[x] = empty;
         else row[x] = compose.finish(blend ? blend5(c, compose.backdrop) : c);
@@ -1343,6 +1380,13 @@ void drawSliceHires(Slice& s, Drawer& d);
 void takeJobs(Drawer& d)
 {
     Pool& p = wide.pool;
+    if (p.rows) {
+        // Disjoint strips, dynamically balanced across the emulation thread and helpers.
+        constexpr int strip = 8;
+        for (int y; (y = p.next.fetch_add(strip, std::memory_order_relaxed)) < p.rowEnd;)
+            for (int i = y; i < std::min(y + strip, p.rowEnd); ++i) p.rows(p.context, i);
+        return;
+    }
     for (int i; (i = p.next.fetch_add(1)) < (int) p.jobs.size();) drawSlice(*p.jobs[i], d);
 }
 
@@ -1416,6 +1460,34 @@ void waitSlices()
     p.pending = false;
 }
 
+// Called after waitSlices. The stack-owned callback is valid until all helpers
+// release their busy count. No new slice work starts before this join.
+template<class Row>
+void composeRows(int first, int end, bool parallel, Row& row)
+{
+    Pool& p = wide.pool;
+    if (!parallel || p.threads.empty() || end - first < 32) {
+        for (int y = first; y < end; ++y) row(y);
+        return;
+    }
+    const int active = (int)p.threads.size();
+    {
+        std::lock_guard<std::mutex> l(p.lock);
+        p.context = &row;
+        p.rows = [](void* ctx, int y) { (*static_cast<Row*>(ctx))(y); };
+        p.next = first;
+        p.rowEnd = end;
+        p.busy = p.active = active;
+        ++p.generation;
+    }
+    for (int i = 0; i < active; ++i) p.wake[i].notify_one();
+    takeJobs(wide.drawers[HELPERS]);
+    std::unique_lock<std::mutex> l(p.lock);
+    p.done.wait(l, [&] { return p.busy.load(std::memory_order_acquire) == 0; });
+    p.rows = nullptr;
+    p.context = nullptr;
+}
+
 void stopPool()
 {
     waitSlices();
@@ -1480,6 +1552,7 @@ void pk_nds_wide_set(NDS* nds, bool on)
     }
     for (int i = 0; i < HELPERS; i++) wide.pool.threads.emplace_back(helperLoop, i);
     wide.out.assign((size_t) OW * OH, 0xFF000000u);
+    std::fill_n(wide.plainRow, H3D, false);
     nds->GPU.GPU3D.WideHookUser = &wide;
     nds->GPU.GPU3D.WideSubmitHook = onSubmit;
     nds->GPU.GPU3D.WideSwapHook = onSwap;
@@ -1659,7 +1732,8 @@ uint16_t marginBgPixel(NDS* nds, const Shown2D& u, int bx, int by);
 } // namespace
 
 // Subset of the host's emulation time, including the margins and job dispatch.
-static u64 wideFrameTicks;
+static u64 wideFrameTicks, rowTicks;
+static unsigned parallelFrames;
 static unsigned wideFrames;
 void pd_nx2_wide_report()
 {
@@ -1667,13 +1741,17 @@ void pd_nx2_wide_report()
         fprintf(stderr, "NX2: widescreen frame work %.3f ms over %u frames, margins L/R/T/B %d/%d/%d/%d\n",
                 (double)armTicksToNs(wideFrameTicks) / 1e6 / wideFrames, wideFrames,
                 wide.needL, wide.needR, wide.needT, wide.needB);
-    wideFrameTicks = wideFrames = 0;
+    if (wideFrames)
+        fprintf(stderr, "NX2: margin rows %.3f ms/frame, parallel %u/%u\n",
+                (double)armTicksToNs(rowTicks) / 1e6 / wideFrames, parallelFrames, wideFrames);
+    wideFrameTicks = rowTicks = wideFrames = parallelFrames = 0;
 }
 
 bool pk_nds_wide_frame(NDS* nds, const uint32_t* top, bool draw, bool margins, bool drawNext, bool battle)
 {
     if (!wide.on || nds != wide.nds || !top) return false;
     const auto wideStart = armGetSystemTick();
+    if (!draw) std::fill_n(wide.plainRow, H3D, false);
     // GPU mode's plan instead of the margins' colours: for the GL compositor, or the hires slices' (pk_nds_wide_hires)
     const bool planning = wide.gpu || wide.planOnly;
     waitSlices();
@@ -1963,7 +2041,27 @@ bool pk_nds_wide_frame(NDS* nds, const uint32_t* top, bool draw, bool margins, b
         const bool simpleField = threeDOnTop && !planning && !compose.count &&
                                  !compose.weather && !compose.fx;
         const u32 empty = compose.finish(compose.backdrop);
-        for (int y = wide.cy0; y < wide.cy1; y++) {
+        const auto rowStart = armGetSystemTick();
+        const bool parallel = threeDOnTop && !battle && !planning && !wide.pool.threads.empty();
+        if (parallel) {
+            // overlayPixel lazily decodes tiled backgrounds. Wrapped screen rows
+            // can alias, so populate those shared rows once before dispatch.
+            for (int i = 0; i < compose.count; ++i) {
+                auto& layer = compose.layers[i];
+                if (!layer.full) continue;
+                for (int y = wide.cy0; y < wide.cy1; ++y) {
+                    const int by = (y + layer.sy) & (layer.h - 1);
+                    if (layer.rowDone[by]) continue;
+                    decodeRow(nds, layer, by, layer.rows.data() + (size_t)by * layer.w);
+                    layer.rowDone[by] = 1;
+                }
+            }
+            ++parallelFrames;
+        }
+        const bool sameStyle = simpleField && wide.prevLeft == wide.cx0 && wide.prevRight == wide.cx1 &&
+            wide.prevBackdrop == compose.backdrop && wide.prevBrightness == compose.mb &&
+            wide.prevBlend == compose.blendCnt;
+        auto renderRow = [&](int y) {
             u32* row = &wide.out[(size_t) (y + MY) * OW + MX];   // row[x], x from -MX
             if (y >= 0 && y < H3D && !planning) {
                 const u32* src = top + y * W3D;
@@ -2052,18 +2150,28 @@ bool pk_nds_wide_frame(NDS* nds, const uint32_t* top, bool draw, bool margins, b
                 row[x] = threeDOnTop ? composed(compose, x, y, marginPixel(x, y)) : color(off);
             };
             if (simpleField && y >= SPARE && y < H3D - SPARE && !blackL[y] && !blackR[y]) {
+                const bool reuse = sameStyle && wide.plainRow[y];
+                wide.plainRow[y] = true;
                 constexpr int span = W3D - OVERLAP;
-                fieldSpan(row, y, -2, wide.cx0, -span, empty);
-                fieldSpan(row, y, -1, std::max(wide.cx0, -span), 0, empty);
-                fieldSpan(row, y, 1, W3D, std::min(wide.cx1, W3D + span), empty);
-                fieldSpan(row, y, 2, W3D + span, wide.cx1, empty);
-                continue;
+                fieldSpan(row, y, -2, wide.cx0, -span, empty, reuse);
+                fieldSpan(row, y, -1, std::max(wide.cx0, -span), 0, empty, reuse);
+                fieldSpan(row, y, 1, W3D, std::min(wide.cx1, W3D + span), empty, reuse);
+                fieldSpan(row, y, 2, W3D + span, wide.cx1, empty, reuse);
+                return;
             }
+            if (y >= 0 && y < H3D) wide.plainRow[y] = false;
             for (int x = wide.cx0; x < 0; x++) margin(x);
             if (y < 0 || y >= H3D)
                 for (int x = 0; x < W3D; x++) margin(x);
             for (int x = W3D; x < wide.cx1; x++) margin(x);
-        }
+        };
+        composeRows(wide.cy0, wide.cy1, parallel, renderRow);
+        wide.prevLeft = wide.cx0;
+        wide.prevRight = wide.cx1;
+        wide.prevBrightness = compose.mb;
+        wide.prevBackdrop = compose.backdrop;
+        wide.prevBlend = compose.blendCnt;
+        rowTicks += armGetSystemTick() - rowStart;
         // The frame's outer rows and columns: the DS outlines polygons where the screen cuts them (edge marking), a
         // dark line once the picture goes on past them. Taken from the slice beside them instead - where the next one
         // in shows the slice's own pixel, so it's the 3D layer there and not a text box or a sprite over it.
