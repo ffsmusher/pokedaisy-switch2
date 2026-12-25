@@ -5,7 +5,20 @@
  // The app's first Nintendo DS core: melonDS (third_party/melonds, 1.1), as pk_ndsm_* behind pk_nds.h (pk_nds_core.cpp
  // hands it the calls while it runs; pk_nds_cores.h). See pk_nds.h for who calls what.
  //
-@@ -181,13 +182,6 @@
+@@ -92,8 +93,10 @@
+     pk::nds::AsyncBatteryFlusher flusher;
+     bool loadingState = false;
+     u32 keys = 0;
+-    u32 top[PK_NDS_W * PK_NDS_H] {};
+-    u32 bottom[PK_NDS_W * PK_NDS_H] {};
++    // One contiguous destination for both layers of the native GPU texture.
++    u32 screens[2 * PK_NDS_W * PK_NDS_H] {};
++    u32* const top = screens;
++    u32* const bottom = screens + PK_NDS_W * PK_NDS_H;
+     std::vector<s16> audio;
+     int audioFrames = 0;
+     int sampleRate = 48000;
+@@ -181,13 +184,6 @@
  #endif
  }
  
@@ -19,7 +32,7 @@
  bool readFile(const char* path, std::vector<u8>& out)
  {
      FILE* f = fopen(path, "rb");
-@@ -290,33 +284,10 @@
+@@ -290,33 +286,10 @@
          LOGE("can't read the ROM");
          return false;
      }
@@ -56,7 +69,7 @@
      if (!romLen) {
          if (FILE* f = fopen(romPath, "rb")) {
              fseek(f, 0, SEEK_END);
-@@ -326,7 +297,7 @@
+@@ -326,7 +299,7 @@
                  // No memory for it (a 512 MB cart in a 32-bit process): the game doesn't start, the app goes on.
                  std::unique_ptr<u8[]> heap(new (std::nothrow) u8[(size_t) n]);
                  if (heap && fread(heap.get(), 1, (size_t) n, f) == (size_t) n) {
@@ -65,7 +78,7 @@
                      romLen = (u32) n;
                  }
              }
-@@ -410,7 +381,8 @@
+@@ -410,7 +383,8 @@
      // shown read 3D lines not drawn yet on the Thor (black from a row down). The cause was a render started for a
      // skipped frame (a state taken or loaded mid-skip, a restart, the thread switched on), whose line signals the next
      // frame took; the patch's SoftRenderer::EnableRenderThread starts none now, and RenderFrame drops any left over.
@@ -75,7 +88,7 @@
      setClock();
      setArm9Shift(boostShift());
      ds->nds->Start();
-@@ -499,7 +471,7 @@
+@@ -499,7 +473,7 @@
          pk_nds_wide_sync();
          pk_nds_gl_set_scale(nds, ds->scaleWant);
      }
@@ -84,7 +97,7 @@
      if (gpu) pk_nds_gl_begin_frame();
  #else
      const bool gpu = false;
-@@ -519,7 +491,7 @@
+@@ -519,7 +493,7 @@
      bool draw = ds->draw && !nds->GPU.SkippingFrame;
      bool drawNext = ds->drawNext || (ds->draw && !draw);
      ds->drawn = draw;
@@ -93,7 +106,7 @@
      nds->GPU.SkipDrawNext = !drawNext;
      // EXPAND: another area's map chunk keeps its props to itself for the frame (pk_nds_field_foreign_props)
      // Only from the field (the last frame's read): a battle or a menu app may have freed the map chunks.
-@@ -535,17 +507,18 @@
+@@ -535,17 +509,18 @@
      if (framesSinceStart <= START_FRAMES) framesSinceStart++;
      if (crashFrames == 1) crashedAtStart = framesSinceStart <= START_FRAMES;
      pk_nds_field_foreign_props(ds->field, mainRead32, mainWrite32, 0);
@@ -116,7 +129,7 @@
          if ((cc & (1u << 31)) && ((cc >> 29) & 0x3) != 1) {
              ds->sinceCapture = 0;
              if (ds->captureRun < (1 << 20)) ds->captureRun++;
-@@ -580,7 +553,7 @@
+@@ -580,7 +555,7 @@
          bool battle = inBattle && pk_nds_battle_margins(ds->field);
          pk_nds_wide_gpu_want(overworld || battle);
          pk_nds_wide_in_battle(inBattle);
@@ -125,7 +138,7 @@
      }
      // Stage settled SRAM once while the core is quiescent, before releasing pk_ndsMemLock for post-frame work.
      std::string savePath;
-@@ -1150,7 +1123,7 @@
+@@ -1150,7 +1125,7 @@
      if (!ds || ds->wide == on) return;
      ds->wide = on;
  #ifdef PK_NDS_GL
@@ -134,7 +147,7 @@
  #endif
      pk_nds_wide_set(ds->nds, on);
  }
-@@ -1200,14 +1173,14 @@
+@@ -1200,14 +1175,14 @@
  {
      if (cap > 0) out[0] = 0;
  #ifdef PK_NDS_GL
@@ -151,7 +164,7 @@
  #else
      return false;
  #endif
-@@ -1292,7 +1265,7 @@
+@@ -1292,7 +1267,7 @@
      if (b & PK_NDS_FIELD_BATTLE) return 4;
      // The top screen faded all the way to black or white (master brightness, mode 1 / 2 at 16): between two maps (a
      // door, a warp - the field process stops meanwhile) or two screens. Decides nothing: the zoom holds through it.
@@ -160,7 +173,7 @@
      if ((mb >> 14) == 1 || (mb >> 14) == 2) {
          if ((mb & 0x1F) >= 16) return 5;
      }
-@@ -1310,7 +1283,7 @@
+@@ -1310,7 +1285,7 @@
  int pk_ndsm_fade(void)
  {
      if (!ds) return 0;

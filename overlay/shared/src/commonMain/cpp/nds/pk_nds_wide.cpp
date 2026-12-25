@@ -139,7 +139,8 @@ struct Drawer {
 struct Pool {
     std::vector<std::thread> threads;
     std::mutex lock;
-    std::condition_variable wake, done;
+    std::condition_variable wake[HELPERS], done;
+    int active = 0;
     u64 generation = 0;
     bool quit = false;
     int busy = 0;
@@ -1317,7 +1318,7 @@ void helperLoop(int id)
     for (;;) {
         {
             std::unique_lock<std::mutex> l(p.lock);
-            p.wake.wait(l, [&] { return p.quit || p.generation != seen; });
+            p.wake[id].wait(l, [&] { return p.quit || (id < p.active && p.generation != seen); });
             if (p.quit) return;
             seen = p.generation;
         }
@@ -1348,14 +1349,17 @@ void drawSlices()
         };
         return cost(a) > cost(b);
     });
+    // Wake only as many pinned workers as there are slices. The active set
+    // stays fixed until all workers have acknowledged this generation.
+    const int active = (int)std::min(p.threads.size(), p.jobs.size());
     p.next = 0;
     {
         std::lock_guard<std::mutex> l(p.lock);
-        p.busy = (int) p.threads.size();
+        p.busy = p.active = active;
         p.generation++;
     }
     p.pending = true;
-    p.wake.notify_all();
+    for (int i = 0; i < active; ++i) p.wake[i].notify_one();
 }
 
 // The slices handed out by drawSlices drawn: before anything they read changes (a VBlank, a state load, the lists' swap)
@@ -1388,14 +1392,14 @@ void stopPool()
         std::lock_guard<std::mutex> l(p.lock);
         p.quit = true;
     }
-    p.wake.notify_all();
+    for (auto& wake : p.wake) wake.notify_one();
     for (std::thread& t : p.threads) t.join();
     p.threads.clear();
     p.quit = false;
     // New helpers start at generation 0: one left over from before had them take an old job list at once, and count
     // busy below zero (EXPAND off and on again).
     p.generation = 0;
-    p.busy = 0;
+    p.busy = p.active = 0;
     p.jobs.clear();
 }
 
@@ -2131,6 +2135,8 @@ void pk_nds_wide_check(NDS* nds, const uint32_t* top, int* compared, int* differ
 
 void pk_nds_wide_view(uint32_t* out, int x0, int y0, int w, int h)
 {
+    const int left = std::clamp(wide.cx0 - x0, 0, w);
+    const int right = std::clamp(wide.cx1 - x0, left, w);
     for (int y = 0; y < h; y++) {
         int sy = y0 + y;
         u32* dst = out + (size_t) y * w;
@@ -2139,10 +2145,10 @@ void pk_nds_wide_view(uint32_t* out, int x0, int y0, int w, int h)
             continue;
         }
         const u32* src = &wide.out[(size_t) (sy + MY) * OW + MX];
-        for (int x = 0; x < w; x++) {
-            int sx = x0 + x;
-            dst[x] = sx >= wide.cx0 && sx < wide.cx1 ? src[sx] : 0xFF000000u;
-        }
+        std::fill_n(dst, left, 0xFF000000u);
+        if (right > left)
+            std::copy_n(src + (x0 + left), right - left, dst + left);
+        std::fill(dst + right, dst + w, 0xFF000000u);
     }
 }
 

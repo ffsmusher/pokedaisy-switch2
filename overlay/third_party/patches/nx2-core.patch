@@ -1,6 +1,102 @@
 --- a/src/ARMJIT.cpp
 +++ b/src/ARMJIT.cpp
-@@ -709,6 +709,9 @@
+@@ -103,6 +103,12 @@
+         val = *(T*)&cpu->ITCM[addr & 0x7FFF];
+     else if ((addr & cpu->DTCMMask) == cpu->DTCMBase)
+         val = *(T*)&cpu->DTCM[addr & 0x3FFF];
++    else if (ConsoleType == 0 && (addr >> 24) == 2)
++    {
++        auto& machine = *NDS::Current;
++        auto* ptr = machine.MainRAM + (addr & machine.MainRAMMask);
++        memcpy(&val, ptr, sizeof(T));
++    }
+     else if (std::is_same<T, u32>::value)
+         val = NDS::Current->ARM9Read32(addr);
+     else if (std::is_same<T, u16>::value)
+@@ -123,7 +129,13 @@
+     addr &= ~(sizeof(T) - 1);
+ 
+     T val;
+-    if (std::is_same<T, u32>::value)
++    if (ConsoleType == 0 && (addr >> 24) == 2)
++    {
++        auto& machine = *NDS::Current;
++        auto* ptr = machine.MainRAM + (addr & machine.MainRAMMask);
++        memcpy(&val, ptr, sizeof(T));
++    }
++    else if (std::is_same<T, u32>::value)
+         val = NDS::Current->ARM7Read32(addr);
+     else if (std::is_same<T, u16>::value)
+         val = NDS::Current->ARM7Read16(addr);
+@@ -150,6 +162,14 @@
+     {
+         *(T*)&cpu->DTCM[addr & 0x3FFF] = val;
+     }
++    else if (ConsoleType == 0 && (addr >> 24) == 2)
++    {
++        auto& machine = *NDS::Current;
++        auto* ptr = machine.MainRAM + (addr & machine.MainRAMMask);
++        machine.JIT.CheckAndInvalidate<0, ARMJIT_Memory::memregion_MainRAM>(addr);
++        const T data = static_cast<T>(val);
++        memcpy(ptr, &data, sizeof(T));
++    }
+     else if (std::is_same<T, u32>::value)
+     {
+         NDS::Current->ARM9Write32(addr, val);
+@@ -169,7 +189,15 @@
+ {
+     addr &= ~(sizeof(T) - 1);
+ 
+-    if (std::is_same<T, u32>::value)
++    if (ConsoleType == 0 && (addr >> 24) == 2)
++    {
++        auto& machine = *NDS::Current;
++        auto* ptr = machine.MainRAM + (addr & machine.MainRAMMask);
++        machine.JIT.CheckAndInvalidate<1, ARMJIT_Memory::memregion_MainRAM>(addr);
++        const T data = static_cast<T>(val);
++        memcpy(ptr, &data, sizeof(T));
++    }
++    else if (std::is_same<T, u32>::value)
+         NDS::Current->ARM7Write32(addr, val);
+     else if (std::is_same<T, u16>::value)
+         NDS::Current->ARM7Write16(addr, val);
+@@ -181,6 +209,35 @@
+ void SlowBlockTransfer9(u32 addr, u64* data, u32 num, ARMv5* cpu)
+ {
+     addr &= ~0x3;
++    // Single-page ARM9 transfers cannot straddle a RAM mirror or a TCM boundary.
++    // Keep executable RAM stores on the individual invalidating path.
++    if constexpr (ConsoleType == 0)
++    {
++        if (addr >= cpu->ITCMSize && num <= (4096 - (addr & 4095)) / 4)
++        {
++            const bool dtcm = (addr & cpu->DTCMMask) == cpu->DTCMBase;
++            if (dtcm || (!Write && (addr >> 24) == 2))
++            {
++                auto* ptr = dtcm ? cpu->DTCM + (addr & 0x3FFF)
++                                 : cpu->NDS.MainRAM + (addr & cpu->NDS.MainRAMMask);
++                for (u32 i = 0; i < num; i++)
++                {
++                    u32 word;
++                    if constexpr (Write)
++                    {
++                        word = (u32)data[i];
++                        memcpy(ptr + 4*i, &word, 4);
++                    }
++                    else
++                    {
++                        memcpy(&word, ptr + 4*i, 4);
++                        data[i] = word;
++                    }
++                }
++                return;
++            }
++        }
++    }
+     for (u32 i = 0; i < num; i++)
+     {
+         if (Write)
+@@ -709,6 +766,9 @@
              if (!translatedAddr)
              {
                  Log(LogLevel::Warn,"literal in non executable memory?\n");
@@ -10,7 +106,7 @@
              }
              if (InvalidLiterals.Find(translatedAddr) == -1)
              {
-@@ -819,7 +822,8 @@
+@@ -819,7 +879,8 @@
          bool secondaryFlagReadCond = !canCompile || (instrs[i - 1].BranchFlags & (branch_FollowCondTaken | branch_FollowCondNotTaken));
          if (instrs[i - 1].Info.ReadFlags != 0 || secondaryFlagReadCond)
              FloodFillSetFlags(instrs, i - 2, !secondaryFlagReadCond ? instrs[i - 1].Info.ReadFlags : 0xF);
@@ -400,35 +496,67 @@
      if (r_edgecov & (1<<31))
      {
          xcov = (r_edgecov >> 12) & 0x3FF;
-@@ -1411,6 +1422,60 @@
-     }
+@@ -1394,21 +1405,91 @@
+     rp->XR = rp->SlopeR.Step();
  }
  
++// Bits follow submission order, including flat polygons that cover exactly one row.
++void SoftRenderer3D::IndexRows(int count, int end)
++{
++    const int words = (count + 63) / 64;
++    for (int y = 0; y < end; ++y)
++        std::fill_n(RowMask[y], words, u64(0));
++    for (int i = 0; i < count; ++i)
++    {
++        const auto* poly = PolygonList[i].PolyData;
++        const int first = poly->YTop;
++        const int last = poly->YBottom;
++        const int stop = std::min(end, last + (last == first));
++        const u64 bit = u64(1) << (i & 63);
++        for (int y = std::max(0, first); y < stop; ++y)
++            RowMask[y][i >> 6] |= bit;
++    }
++}
++
++template<class Fn>
++void SoftRenderer3D::ForRow(int y, int count, Fn visit)
++{
++    for (int base = 0; base < count; base += 64)
++        for (u64 mask = RowMask[y][base >> 6]; mask; mask &= mask - 1)
++        {
++            auto* rp = &PolygonList[base + __builtin_ctzll(mask)];
++            visit(rp, rp->PolyData);
++        }
++}
++
+ void SoftRenderer3D::RenderScanline(s32 y, int npolys)
+ {
++    ForRow(y, npolys, [&](RendererPolygon* rp, Polygon* polygon) {
++        if (polygon->IsShadowMask)
++            RenderShadowMaskScanline(rp, y);
++        else
++            RenderPolygonScanline(rp, y);
++    });
++}
++
 +void SoftRenderer3D::SkipScanline(s32 y, int npolys)
 +{
 +    // PokeDaisy: RenderScanline's walk down each polygon's edges, without drawing (RenderPolygonList's rows above
 +    // RowMin): what Render(ShadowMask|Polygon)Scanline change in the renderer and the polygon, nothing else.
-+    for (int i = 0; i < npolys; i++)
-+    {
-+        RendererPolygon* rp = &PolygonList[i];
-+        Polygon* polygon = rp->PolyData;
++    ForRow(y, npolys, [&](RendererPolygon* rp, Polygon* polygon) {
++        PrevIsShadowMask = polygon->IsShadowMask;
 +
-+        if (y >= polygon->YTop && (y < polygon->YBottom || (y == polygon->YTop && polygon->YBottom == polygon->YTop)))
++        if (polygon->YTop != polygon->YBottom)
 +        {
-+            PrevIsShadowMask = polygon->IsShadowMask;
-+
-+            if (polygon->YTop != polygon->YBottom)
-+            {
-+                if (y >= polygon->Vertices[rp->NextVL]->FinalPosition[1] && rp->CurVL != polygon->VBottom)
-+                    SetupPolygonLeftEdge(rp, y);
-+                if (y >= polygon->Vertices[rp->NextVR]->FinalPosition[1] && rp->CurVR != polygon->VBottom)
-+                    SetupPolygonRightEdge(rp, y);
-+            }
-+
-+            rp->XL = rp->SlopeL.Step();
-+            rp->XR = rp->SlopeR.Step();
++            if (y >= polygon->Vertices[rp->NextVL]->FinalPosition[1] && rp->CurVL != polygon->VBottom)
++                SetupPolygonLeftEdge(rp, y);
++            if (y >= polygon->Vertices[rp->NextVR]->FinalPosition[1] && rp->CurVR != polygon->VBottom)
++                SetupPolygonRightEdge(rp, y);
 +        }
-+    }
++
++        rp->XL = rp->SlopeL.Step();
++        rp->XR = rp->SlopeR.Step();
++    });
 +}
 +
 +void SoftRenderer3D::RenderPolygonList(melonDS::GPU&, Polygon** polygons, int npolys)
@@ -437,13 +565,25 @@
 +    ClearBuffers();
 +
 +    int j = 0;
-+    for (int i = 0; i < npolys; i++)
-+    {
+     for (int i = 0; i < npolys; i++)
+     {
+-        RendererPolygon* rp = &PolygonList[i];
+-        Polygon* polygon = rp->PolyData;
+-
+-        if (y >= polygon->YTop && (y < polygon->YBottom || (y == polygon->YTop && polygon->YBottom == polygon->YTop)))
+-        {
+-            if (polygon->IsShadowMask)
+-                RenderShadowMaskScanline(rp, y);
+-            else
+-                RenderPolygonScanline(rp, y);
+-        }
+-    }
 +        if (polygons[i]->Degenerate) continue;
 +        SetupPolygon(&PolygonList[j++], polygons[i]);
 +    }
 +
 +    s32 ymin = std::max(0, RowMin), yend = std::min(192, RowMax);
++    IndexRows(j, yend);
 +    for (s32 y = 0; y < yend; y++)
 +    {
 +        if (y < ymin)
@@ -456,12 +596,10 @@
 +    }
 +    if (yend > ymin)
 +        ScanlineFinalPass(yend-1);
-+}
-+
+ }
+ 
  u32 SoftRenderer3D::CalculateFogDensity(u32 pixeladdr) const
- {
-     u32 z = DepthBuffer[pixeladdr];
-@@ -1461,7 +1526,7 @@
+@@ -1461,7 +1542,7 @@
          // edge marking
          // only applied to topmost pixels
  
@@ -470,7 +608,7 @@
          {
              u32 pixeladdr = FirstPixelOffset + (y*ScanlineWidth) + x;
  
-@@ -1509,7 +1574,7 @@
+@@ -1509,7 +1590,7 @@
          u32 fogB = (GPU3D.RenderFogColor >> 9) & 0x3E; if (fogB) fogB++;
          u32 fogA = (GPU3D.RenderFogColor >> 16) & 0x1F;
  
@@ -479,7 +617,7 @@
          {
              u32 pixeladdr = FirstPixelOffset + (y*ScanlineWidth) + x;
              u32 density, srccolor, srcR, srcG, srcB, srcA;
-@@ -1574,7 +1639,7 @@
+@@ -1574,7 +1655,7 @@
          // edges were flagged and their coverages calculated during rendering
          // this is where such edge pixels are blended with the pixels underneath
  
@@ -488,7 +626,7 @@
          {
              u32 pixeladdr = FirstPixelOffset + (y*ScanlineWidth) + x;
  
-@@ -1652,15 +1717,20 @@
+@@ -1652,15 +1733,20 @@
      }
  
      // clear the screen
@@ -513,7 +651,7 @@
              {
                  u16 val2 = GPU.ReadVRAMFlat_Texture<u16>(0x40000 + (yoff << 9) + (xoff << 1));
                  u16 val3 = GPU.ReadVRAMFlat_Texture<u16>(0x60000 + (yoff << 9) + (xoff << 1));
-@@ -1696,9 +1766,9 @@
+@@ -1696,9 +1782,9 @@
  
          polyid |= (GPU3D.RenderClearAttr1 & 0x8000);
  
@@ -526,7 +664,15 @@
              {
                  u32 pixeladdr = FirstPixelOffset + y + x;
                  ColorBuffer[pixeladdr] = color;
-@@ -1739,22 +1809,44 @@
+@@ -1718,6 +1804,7 @@
+         SetupPolygon(&PolygonList[j++], polygons[i]);
+     }
+ 
++    IndexRows(j, 192);
+     RenderScanline(0, j);
+ 
+     for (s32 y = 1; y < 192; y++)
+@@ -1739,22 +1826,44 @@
  
  void SoftRenderer3D::FinishRendering()
  {
@@ -572,7 +718,7 @@
          // "Render thread, you're up! Get moving."
          Platform::Semaphore_Post(Sema_RenderStart);
      }
-@@ -1813,7 +1905,7 @@
+@@ -1813,7 +1922,7 @@
          return ScrolledLine;
      }
  
@@ -615,15 +761,21 @@
  
      friend void GPU3D::DoSavestate(Savestate* file) noexcept;
  
-@@ -447,6 +454,7 @@
+@@ -445,8 +452,13 @@
+     };
+ 
      RendererPolygon PolygonList[2048];
++    // Per renderer, including each independent widescreen worker.
++    u64 RowMask[192][32];
++    void IndexRows(int count, int end);
++    template<class Fn> void ForRow(int y, int count, Fn visit);
      void TextureLookup(u32 texparam, u32 texpal, s16 s, s16 t, u16* color, u8* alpha) const;
      u32 RenderPixel(const Polygon* polygon, u8 vr, u8 vg, u8 vb, s16 s, s16 t) const;
 +    void SkipScanline(s32 y, int npolys); // PokeDaisy: a row above RowMin, its edges stepped only
      void PlotTranslucentPixel(u32 pixeladdr, u32 color, u32 z, u32 polyattr, u32 shadow);
      void SetupPolygonLeftEdge(RendererPolygon* rp, s32 y) const;
      void SetupPolygonRightEdge(RendererPolygon* rp, s32 y) const;
-@@ -491,6 +499,8 @@
+@@ -491,6 +503,8 @@
      bool Enabled;
  
      bool FrameIdentical;

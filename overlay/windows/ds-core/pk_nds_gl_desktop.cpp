@@ -25,6 +25,9 @@ struct {
     GLuint read = 0, draw = 0, target = 0, texture = 0;
     int width = 0, height = 0;
     GLRenderer* renderer = nullptr;
+    void (*readLayers)(GLuint, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei,
+                       GLenum, GLenum, GLsizei, void*) = nullptr;
+    bool loggedLayers = false;
 } gl;
 namespace ctx {
 
@@ -217,6 +220,8 @@ bool ensure_gl()
     glGetIntegerv(GL_MAX_TEXTURE_SIZE, &gl.maxTexture);
     fprintf(stderr, "DS RESOLUTION: OpenGL %s, %s (textures up to %d)\n", version ? version : "?",
             (const char*) glGetString(GL_RENDERER), gl.maxTexture);
+    if (major > 4 || (major == 4 && minor >= 5))
+        gl.readLayers = reinterpret_cast<decltype(gl.readLayers)>(ctx::proc("glGetTextureSubImage"));
     gl.supported = 1;
     return true;
 }
@@ -366,6 +371,23 @@ bool pk_nds_gl_frame(NDS* nds,int,int,int,int,uint32_t* top,uint32_t* bottom)
     void *a=nullptr,*b=nullptr;
     if (nds->GPU.GetFramebuffers(&a,&b) || !a) return false;
     gl.texture=*static_cast<GLuint*>(a);
+    // At 1x the CPU compositor needs both layers unchanged. Read them in
+    // one bounded transfer, skipping the two intermediate FBO blits.
+    if (gl.scale == 1 && gl.readLayers && bottom == top + 256*192) {
+        glPixelStorei(GL_PACK_ALIGNMENT,4);
+        glPixelStorei(GL_PACK_ROW_LENGTH,0);
+        glPixelStorei(GL_PACK_IMAGE_HEIGHT,0);
+        gl.readLayers(gl.texture,0,0,0,0,256,192,2,GL_RGBA,GL_UNSIGNED_BYTE,
+                      2*256*192*sizeof(uint32_t),top);
+        if (glGetError() == GL_NO_ERROR) {
+            if (!gl.loggedLayers) fprintf(stderr,"NX2: single transfer for both DS screens at 1x\n");
+            gl.loggedLayers = true;
+            gpu_settled();
+            return true;
+        }
+        gl.readLayers = nullptr;
+        fprintf(stderr,"NX2: reverting to per-screen GPU transfers\n");
+    }
     if (!readScreen(0,0,0,256,192,256,192,top) || !readScreen(1,0,0,256,192,256,192,bottom)) {
         fprintf(stderr,"NX2: failed GPU readback, switching to software\n");
         pk_nds_gl_set_scale(nds,1);
