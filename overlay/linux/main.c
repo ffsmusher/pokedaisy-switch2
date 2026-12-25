@@ -1,3 +1,6 @@
+#ifdef PD_SWITCH
+#include "ds_launch.h"
+#endif
 /* PokeDaisy Linux: an SDL2 frontend for the PokeDaisy libretro cores. The companion, HUD, quick menu, FLY / PC /
  * REPEL / BIKE and EXPAND are the cores' own (libretro/, libretro/armgba/), so this host shows exactly what the
  * cores do on every other frontend. It loads the core for the ROM from beside the binary
@@ -6085,8 +6088,6 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
   const char *coreName = core_for(path);
   pd_bug_note_game(path, coreName);
 #if defined(PD_SWITCH) && defined(POCKET_STATIC_DS_FALLBACK)
-  // A DS game: melonDS's recompiler with fast memory, without it, or the build without the recompiler, as the last
-  // start went (switch_host.c's marker) or L held says.
   if (coreName && !strcmp(coreName, "pokedaisy_ds_libretro" PD_CORE_EXT)) {
     const enum pd_switch_ds_mode mode = pd_switch_ds_mode(root);
     fprintf(stderr, "R4: DS mode %d (0 interpreter, 1 kaiHEN JIT)\n",(int)mode);
@@ -8925,6 +8926,13 @@ int main(int argc, char **argv) {
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--data") && i + 1 < argc)
       root = argv[++i], dataGiven = true;
+#ifdef PD_SWITCH
+    else if (!strcmp(argv[i], "--ds-launch") && i + 1 < argc) {
+      const char *name = argv[++i];
+      for (int mode = DS_JIT_SW; mode <= DS_INTERP_GPU; ++mode)
+        if (!strcmp(name, ds_launch_name(mode))) dsLaunch = mode;
+    }
+#endif
     else if (!strcmp(argv[i], "--from-list"))
       romFromList = true;
     else if (!strcmp(argv[i], "--save") && i + 1 < argc)
@@ -9503,6 +9511,9 @@ int main(int argc, char **argv) {
         library_pause(true); // no hashing or cover downloads while a game plays
         libraryUp = false;
         run_game(picked, 0, NULL, true); // the last game's result is the exit status
+#ifdef PD_SWITCH
+        dsLaunch = DS_DEFAULT;
+#endif
         library_pause(false);
         libraryClick = false; // a click in the game is not one in the library
         libraryWheel = 0;

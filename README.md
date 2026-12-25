@@ -54,15 +54,14 @@ Options include wild encounters, trainers, levels, starters, base stats and abil
 
 ## Experimental DS graphics on Switch 2
 
-With DS Resolution set to Original, hold R while opening a DS game to try native-resolution GPU rendering for both 2D and 3D through OpenGL on OunceVK. Launch without R to compare software 3D. Hold L for the interpreter. Higher resolutions already request GPU rendering. A failed GPU setup falls back to software.
+Select a DS game and press **B** to open its ROM options. Choose **JIT + Software**, **JIT + GPU**, **Interpreter + Software**, or **Interpreter + GPU**. Each choice runs once at native resolution without changing saved settings. Regular **Play** uses the saved resolution (software at Original, GPU at higher resolutions) and requests JIT.
 
-Check `DATA/host.log` for `NX2 3.0: GPU 2D and 3D at 1x` to confirm startup. The OunceVK timing line alone also appears in software mode. Fault-based FastMem remains disabled.
+Check `DATA/host.log` for `NX2: selected launch`, `DS mode` (0 interpreter, 1 JIT), and `NX2: active renderer`. GPU setup can fall back to software. Both renderers use OunceVK for presentation. Fault-based FastMem remains disabled.
 
 ## Compatibility
 
 - Game Boy, Game Boy Color and Game Boy Advance use mGBA.
-- Nintendo DS uses [melonDS NX2 3.0](https://github.com/Clutch0011/melonDS-NX2/tree/v3.0) with kaiHEN JIT. Use in-game saves when upgrading because older save states may be incompatible. Hold L when
-  opening a DS game to use the interpreter. A failed JIT startup can also trigger this fallback.
+- Nintendo DS uses [melonDS NX2 3.0](https://github.com/Clutch0011/melonDS-NX2/tree/v3.0) with kaiHEN JIT. Use in-game saves when upgrading because older save states may be incompatible. A failed JIT startup can trigger interpreter fallback.
 - ZIP and 7z archives are supported. Use one game per archive. Encrypted files
   are unsupported. The ROM and its 7z solid block must each fit within 512 MiB.
 - The port uses the ARM64 LZMA decoder and overlaps extraction and SD writes where possible.

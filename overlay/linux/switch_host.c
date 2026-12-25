@@ -1,3 +1,6 @@
+#ifdef PD_SWITCH
+#include "ds_launch.h"
+#endif
 /* switch_host.h on libnx. */
 #include "switch_host.h"
 #include <stdio.h>
@@ -232,7 +235,8 @@ bool pd_switch_keyboard(const char *guide, const char *initial, char *out, size_
   return R_SUCCEEDED(rc);
 }
 
-/* Leave a startup marker until emulation is stable. Hold L to use the interpreter. */
+enum ds_launch dsLaunch = DS_DEFAULT;
+/* Leave a startup marker until emulation is stable. */
 static char dsMarker[1024];
 
 #ifdef POCKET_VERSION
@@ -280,19 +284,13 @@ static bool pd_probe_jit(void) {
 
 enum pd_switch_ds_mode pd_switch_ds_mode(const char *dataDir) {
   snprintf(dsMarker, sizeof dsMarker, "%s/ds-recompiler-starting", dataDir);
-  char offPath[1024], text[64];
-  snprintf(offPath, sizeof offPath, "%s/ds-fastmem-off", dataDir);
-  PadState pad;
-  padConfigureInput(1, HidNpadStyleSet_NpadStandard);
-  padInitializeDefault(&pad);
-  padUpdate(&pad);
-  // Per-launch opt-in. Higher DS resolutions already request accelerated 3D.
-  if ((padGetButtons(&pad) & (HidNpadButton_R | HidNpadButton_L)) == HidNpadButton_R)
-    setenv("PD_NX2_GPU", "1", 1);
+  char text[64];
+  fprintf(stderr, "NX2: selected launch %s\n", ds_launch_name(dsLaunch));
+  if (dsLaunch == DS_DEFAULT)
+    unsetenv("PD_NX2_RENDERER");
   else
-    unsetenv("PD_NX2_GPU");
-  if (padGetButtons(&pad) & HidNpadButton_L) {
-    fprintf(stderr, "DS: L held, without the recompiler this time\n");
+    setenv("PD_NX2_RENDERER", dsLaunch == DS_JIT_GPU || dsLaunch == DS_INTERP_GPU ? "gpu" : "software", 1);
+  if (dsLaunch == DS_INTERP_SW || dsLaunch == DS_INTERP_GPU) {
     dsMarker[0] = 0;
     return PD_DS_INTERPRETER;
   }
@@ -400,9 +398,10 @@ bool pd_switch_relaunch(const char *rom) {
   // A name with a quote in it can't be passed that way, so that game runs in this program instead.
   if (rom && strchr(rom, '"'))
     return false;
-  if (rom)
-    snprintf(args, sizeof args, "\"%s\" --from-list \"%s\"", self, rom);
-  else
+  if (rom) {
+    int n = snprintf(args, sizeof args, "\"%s\" --from-list --ds-launch %s \"%s\"", self, ds_launch_name(dsLaunch), rom);
+    if (n < 0 || (size_t)n >= sizeof args) return false;
+  } else
     snprintf(args, sizeof args, "\"%s\"", self);
   return R_SUCCEEDED(envSetNextLoad(self, args));
 }

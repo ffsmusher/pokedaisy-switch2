@@ -47,6 +47,7 @@ bool overlay_two_screen_app();
 #include <string>
 #include <vector>
 
+extern bool pd_nx2_gpu_active();
 namespace {
 
 retro_environment_t env_cb;
@@ -1415,12 +1416,12 @@ RETRO_API void retro_run(void)
     GlRelease glRelease;
     frameNo++;
     // DS RESOLUTION: the 3D's scale, handed to the engine for the next frame (it switches the renderer between frames).
-    const int wantRes = overlay_ds_resolution();
+    // Explicit benchmarks use native resolution without changing saved settings.
+    const char *forced = std::getenv("PD_NX2_RENDERER");
+    const int wantRes = forced ? 0 : overlay_ds_resolution();
+    const bool nativeGpu = forced && !strcmp(forced, "gpu");
     if (wantRes != resSetting) {
         resSetting = wantRes;
-        // Zero is an explicit request for the 1x GPU path. One still forces software.
-        const bool nativeGpu = wantRes == 0 && std::getenv("PD_NX2_GPU");
-        if (nativeGpu) fprintf(stderr, "NX2: native DS GPU requested via OunceVK GL\n");
         pk_ndsm_set_scale(nativeGpu ? 0 : wantRes + 1);
     }
     // Dual-screen Linux / desktop host poll (before compose_layout so top screen stays top-only immediately).
@@ -1590,6 +1591,13 @@ RETRO_API void retro_run(void)
     const auto begin8=Timer8::now();
     pk_ndsm_run_frame();
     const auto end8=Timer8::now();
+    static int lastGpu = -1;
+    const int gpuNow = pd_nx2_gpu_active();
+    if (frameNo == 1 || lastGpu != gpuNow) {
+        fprintf(stderr, "NX2: active renderer %s (requested %s)\n", gpuNow ? "GPU" : "software",
+                nativeGpu || wantRes > 0 ? "GPU" : "software");
+        lastGpu = gpuNow;
+    }
     pk_nds_gl_release(); // the frontend's calls below may draw
     int16_t audio[2048 * 2];
     const int frames = pk_ndsm_read_audio(audio, 2048);

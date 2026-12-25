@@ -1,3 +1,6 @@
+#ifdef PD_SWITCH
+#include "ds_launch.h"
+#endif
 /* The library (library.h): the app's LibraryActivity drawn with the companion's pieces (3ds/core). */
 #include "library.h"
 #include "randomizer.h"
@@ -5026,12 +5029,17 @@ static bool desktop_entries(void) {
 }
 
 /* The game menu's rows: TEXTURE PACK only for a 3DS game, ADD TO DESKTOP only where a desktop runs. */
-enum menu_row { M_PLAY, M_FAVORITE, M_CHEATS, M_IMPORT, M_RESTORE, M_SAVE_FOLDER, M_TEXTURES, M_RENAME, M_COVER, M_INFO, M_HIDE, M_DESKTOP, M_DELETE, M_CANCEL, M_COUNT };
+enum menu_row { M_PLAY, M_JIT_SW, M_JIT_GPU, M_INTERP_SW, M_INTERP_GPU, M_FAVORITE, M_CHEATS, M_IMPORT, M_RESTORE, M_SAVE_FOLDER, M_TEXTURES, M_RENAME, M_COVER, M_INFO, M_HIDE, M_DESKTOP, M_DELETE, M_CANCEL, M_COUNT };
 static enum menu_row menuRows[M_COUNT];
 static int menu_rows(void) {
   int n = 0;
+  bool ds = false;
+#if defined(PD_SWITCH) && defined(POCKET_STATIC_DS_FALLBACK)
+  ds = selected >= 0 && selected < shownCount && games[shown[selected]].console == C_DS;
+#endif
   for (int i = 0; i < M_COUNT; i++)
-    if ((i != M_DESKTOP || desktop_entries()) &&
+    if ((ds || i < M_JIT_SW || i > M_INTERP_GPU) &&
+        (i != M_DESKTOP || desktop_entries()) &&
         (i != M_TEXTURES || (selected >= 0 && selected < shownCount && games[shown[selected]].console == C_3DS && host && host->pickPack)))
       menuRows[n++] = (enum menu_row)i;
   return n;
@@ -5326,6 +5334,17 @@ static void menu_choose(void) {
   }
   struct game *g = &games[shown[selected]];
   switch (menuCursor >= 0 && menuCursor < menu_rows() ? menuRows[menuCursor] : M_CANCEL) {
+#ifdef PD_SWITCH
+  case M_JIT_SW:
+  case M_JIT_GPU:
+  case M_INTERP_SW:
+  case M_INTERP_GPU: {
+    static const enum ds_launch modes[] = {DS_JIT_SW, DS_JIT_GPU, DS_INTERP_SW, DS_INTERP_GPU};
+    dsLaunch = modes[menuRows[menuCursor] - M_JIT_SW];
+    play();
+    break;
+  }
+#endif
   case M_PLAY:
     play();
     break;
@@ -7050,7 +7069,8 @@ void library_draw_top(struct pd_canvas *c, uint32_t clear) {
   if (menuOpen && selected < shownCount) {
     const struct game *g = &games[shown[selected]];
     const int rowsN = menu_rows();
-    const char *const names[M_COUNT] = {"PLAY",   g->fav ? "UNFAVORITE" : "FAVORITE", "CHEATS", "IMPORT SAVE", "RESTORE BACKUP",
+    const char *const names[M_COUNT] = {"PLAY", "JIT + SOFTWARE", "JIT + GPU", "INTERPRETER + SOFTWARE", "INTERPRETER + GPU",
+                                        g->fav ? "UNFAVORITE" : "FAVORITE", "CHEATS", "IMPORT SAVE", "RESTORE BACKUP",
                                         "SAVE FOLDER", "TEXTURE PACK", "RENAME", "REPLACE COVER", "INFO", "HIDE", "ADD TO DESKTOP", "DELETE ROM", "CANCEL"};
     const char *rows[M_COUNT];
     for (int i = 0; i < rowsN; i++)
